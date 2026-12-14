@@ -119,6 +119,7 @@ fun App(vm: QmxViewModel) {
         TopBar(s, vm)
         Display(s, vm)
         BandNotice(s, vm)
+        SidebandHint(s, vm)
         TxBar(s, vm)
         // Five tabs don't fit on narrow phones without wrapping; scroll instead.
         ScrollableTabRow(selectedTabIndex = tab, containerColor = Color.Transparent, edgePadding = 0.dp) {
@@ -254,6 +255,41 @@ private fun Display(s: RadioState, vm: QmxViewModel) {
     }
     if (editing) FreqDialog(s.activeFreq, onDismiss = { editing = false }) {
         vm.setFrequency(it); editing = false
+    }
+}
+
+/** Suggests the conventional sideband (LSB below 10 MHz, USB above; USB on 60 m). */
+@Composable
+private fun SidebandHint(s: RadioState, vm: QmxViewModel) {
+    if (!s.connected || s.tuning) return
+    val hint = Sideband.hint(s.activeFreq, s.mode) ?: return
+    val name = { m: Int -> if (m == 1) "LSB" else "USB" }
+    val text = when (hint) {
+        is Sideband.Hint.Wrong ->
+            "Voice ${if (hint.bandName.startsWith("above") || hint.bandName.startsWith("below")) hint.bandName else "on ${hint.bandName}"} " +
+                "is normally ${name(hint.recommended)}, not ${name(hint.current)}."
+        is Sideband.Hint.NoSsb ->
+            "SSB is not used on ${hint.bandName}: the maximum bandwidth there is 800 Hz (CW and narrow digital modes only)."
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Amber.copy(alpha = 0.12f))
+            .border(1.dp, Amber.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("ⓘ", color = Amber, fontSize = 16.sp)
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = Color(0xFFFFE0B2), fontSize = 13.sp, lineHeight = 17.sp, modifier = Modifier.weight(1f))
+        when (hint) {
+            is Sideband.Hint.Wrong -> TextButton(onClick = {
+                vm.setMode(if (hint.recommended == 1) Cat.Mode.LSB else Cat.Mode.USB)
+            }) { Text("Use ${name(hint.recommended)}") }
+            is Sideband.Hint.NoSsb -> TextButton(onClick = { vm.setMode(Cat.Mode.CW) }) { Text("Use CW") }
+        }
     }
 }
 

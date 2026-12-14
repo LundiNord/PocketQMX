@@ -63,3 +63,29 @@ object BandPlan {
         return if (occ.first < band.lowHz || occ.last > band.highHz) Result.NearEdge(band) else Result.Inside(band)
     }
 }
+
+/** Which sideband amateur voice conventionally uses on a frequency. */
+object Sideband {
+
+    sealed interface Hint {
+        /** Using [current] where the convention is [recommended] (mode codes: 1 LSB, 2 USB). */
+        data class Wrong(val bandName: String, val current: Int, val recommended: Int) : Hint
+        /** SSB does not fit this band at all (AFuV: max 800 Hz bandwidth). */
+        data class NoSsb(val bandName: String) : Hint
+    }
+
+    private val sixtyMetres = 5_250_000L..5_450_000L
+
+    /** 1 = LSB, 2 = USB. LSB below 10 MHz except 60 m; USB from 10 MHz up. */
+    fun recommended(hz: Long): Int = if (hz < 10_000_000 && hz !in sixtyMetres) 1 else 2
+
+    /** Hint for the dial frequency in SSB [mode] (1 or 2), or null if it matches or does not apply. */
+    fun hint(hz: Long, mode: Int): Hint? {
+        if (hz <= 0 || (mode != 1 && mode != 2)) return null
+        val band = BandPlan.germany.firstOrNull { hz in it.lowHz..it.highHz }
+        val name = band?.name ?: if (hz < 10_000_000) "below 10 MHz" else "above 10 MHz"
+        if (band != null && band.name in setOf("2200 m", "630 m", "30 m")) return Hint.NoSsb(band.name)
+        val rec = recommended(hz)
+        return if (rec != mode) Hint.Wrong(name, mode, rec) else null
+    }
+}

@@ -28,6 +28,8 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
 - Rotary tuning knob with haptic detents, ± step buttons, steps from 10 Hz to 100 kHz
 - Band buttons from 160 m to 6 m: a band button goes to the CW or FT8 frequency for the current mode. Band ▲/▼ use the QMX's own band table.
 - Modes: LSB, USB, CW, CW-R, AM, DIGI
+- Sideband hint: in LSB/USB, suggests the conventional sideband for the frequency (LSB below 10 MHz, USB from 10 MHz
+  up, USB on 60 m) with a one-tap switch. On 30 m it notes that SSB doesn't fit the 800 Hz bandwidth limit.
 - VFO A / B / Split, A→B, A⇄B swap
 - RIT on/off, ±10/±50 Hz, clear
 - S-meter while receiving, and output power and SWR while transmitting
