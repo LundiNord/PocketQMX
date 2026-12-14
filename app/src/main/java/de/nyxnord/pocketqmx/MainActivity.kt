@@ -1,0 +1,715 @@
+package de.nyxnord.pocketqmx
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+private val Amber = Color(0xFFFFB300)
+private val TxRed = Color(0xFFE53935)
+private val Panel = Color(0xFF1B1F24)
+private val Lcd = Color(0xFF0B1A10)
+private val LcdText = Color(0xFF7CFF9B)
+
+class MainActivity : ComponentActivity() {
+    private val vm: QmxViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (savedInstanceState == null) {
+            vm.handleIntent(intent)
+            if (intent?.action != "android.hardware.usb.action.USB_DEVICE_ATTACHED") vm.connect()
+        }
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Amber, onPrimary = Color.Black,
+                    secondary = Color(0xFF80CBC4),
+                    background = Color(0xFF101214), surface = Panel,
+                    surfaceVariant = Color(0xFF262B31),
+                )
+            ) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    App(vm)
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        vm.handleIntent(intent)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Safety: never keep transmitting when the app leaves the screen.
+        val s = vm.state.value
+        if (s.ptt) vm.ptt(false)
+        if (s.tuning) vm.tune(false)
+    }
+}
+
+@Composable
+fun App(vm: QmxViewModel) {
+    val s by vm.state.collectAsStateWithLifecycle()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .systemBarsPadding()
+            .imePadding()
+    ) {
+        TopBar(s, vm)
+        Display(s, vm)
+        TxBar(s, vm)
+        TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
+            listOf("Radio", "CW", "Console").forEachIndexed { i, t ->
+                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
+            }
+        }
+        Box(Modifier.weight(1f)) {
+            when (tab) {
+                0 -> RadioTab(s, vm)
+                1 -> CwTab(s, vm)
+                2 -> ConsoleTab(vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopBar(s: RadioState, vm: QmxViewModel) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(if (s.connected) Color(0xFF43A047) else Color(0xFF616161))
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (s.connected) (s.deviceName.ifBlank { "QMX" }) else "Pocket QMX",
+                fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1
+            )
+            Text(
+                if (s.connected && s.firmware.isNotEmpty()) "Firmware ${s.firmware}" else s.status,
+                fontSize = 12.sp, color = Color.Gray, maxLines = 2
+            )
+        }
+        if (s.connected) OutlinedButton(onClick = { vm.disconnect() }) { Text("Disconnect") }
+        else Button(onClick = { vm.connect() }) { Text("Connect") }
+    }
+}
+
+@Composable
+private fun Display(s: RadioState, vm: QmxViewModel) {
+    var editing by remember { mutableStateOf(false) }
+    val showLcd by vm.showLcd.collectAsStateWithLifecycle()
+    Card(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        colors = CardDefaults.cardColors(containerColor = Panel)
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Badge(
+                    when {
+                        s.split -> "SPLIT"
+                        s.vfoB -> "VFO B"
+                        else -> "VFO A"
+                    }, Amber
+                )
+                Spacer(Modifier.width(6.dp))
+                Badge(if (s.tuning) "TUNE" else Cat.Mode.of(s.mode)?.label ?: "--", Color(0xFF80CBC4))
+                if (s.ritOn) {
+                    Spacer(Modifier.width(6.dp))
+                    Badge("RIT %+d".format(s.ritHz), Color(0xFFCE93D8))
+                }
+                Spacer(Modifier.weight(1f))
+                if (s.swrLocked) {
+                    Badge("SWR LOCK", TxRed)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Badge(if (s.tx) "TX" else "RX", if (s.tx) TxRed else Color(0xFF43A047), filled = s.tx)
+            }
+            val shown = if (s.tx) s.opFreq else s.activeFreq.takeIf { it > 0 } ?: s.opFreq
+            Text(
+                Cat.formatFreq(shown),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 44.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (s.tx) TxRed else Amber,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = s.connected) { editing = true }
+                    .padding(vertical = 4.dp)
+            )
+            Row {
+                Text(
+                    "A ${Cat.formatFreq(s.freqA)}", fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp, color = if (!s.vfoB) Color.White else Color.Gray
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "B ${Cat.formatFreq(s.freqB)}", fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp, color = if (s.vfoB || s.split) Color.White else Color.Gray
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            if (s.tx) {
+                Meter("PWR", ((s.powerW ?: 0.0) / 10.0).toFloat(), s.powerW?.let { "%.1f W".format(it) } ?: "--", TxRed)
+                Spacer(Modifier.height(4.dp))
+                Meter(
+                    "SWR", (((s.swr ?: 1.0) - 1.0) / 2.0).toFloat(),
+                    s.swr?.let { "%.2f".format(it) } ?: "--",
+                    if ((s.swr ?: 1.0) > 2.0) TxRed else Amber
+                )
+            } else {
+                Meter("S", ((s.sMeterDb ?: 0) / 100f), s.sMeterDb?.let { "$it dB" } ?: "--", Color(0xFF66BB6A))
+            }
+            if (showLcd && s.lcd.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                val l = s.lcd.padEnd(32)
+                Text(
+                    l.take(16) + "\n" + l.drop(16).take(16),
+                    fontFamily = FontFamily.Monospace, color = LcdText, fontSize = 14.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Lcd)
+                        .padding(8.dp),
+                    textAlign = TextAlign.Center, lineHeight = 17.sp
+                )
+            }
+        }
+    }
+    if (editing) FreqDialog(s.activeFreq, onDismiss = { editing = false }) {
+        vm.setFrequency(it); editing = false
+    }
+}
+
+@Composable
+private fun Badge(text: String, color: Color, filled: Boolean = false) {
+    Text(
+        text,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        color = if (filled) Color.White else color,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (filled) color else color.copy(alpha = 0.15f))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    )
+}
+
+@Composable
+private fun Meter(label: String, fraction: Float, value: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.width(36.dp), fontSize = 12.sp, color = Color.Gray)
+        LinearProgressIndicator(
+            progress = { fraction.coerceIn(0f, 1f) },
+            modifier = Modifier
+                .weight(1f)
+                .height(10.dp)
+                .clip(RoundedCornerShape(5.dp)),
+            color = color, trackColor = Color(0xFF2A2F35), drawStopIndicator = {}
+        )
+        Text(value, Modifier.width(72.dp), fontSize = 12.sp, textAlign = TextAlign.End, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun TxBar(s: RadioState, vm: QmxViewModel) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        HoldButton("Hold to TUNE", active = s.tuning, enabled = s.connected && !s.ptt, color = Amber,
+            modifier = Modifier.weight(1f)) { vm.tune(it) }
+        HoldButton("Hold for PTT", active = s.ptt, enabled = s.connected && !s.tuning, color = TxRed,
+            modifier = Modifier.weight(1.4f)) { vm.ptt(it) }
+    }
+}
+
+/** Momentary button: transmits only while a finger is on it. */
+@Composable
+private fun HoldButton(
+    label: String, active: Boolean, enabled: Boolean, color: Color,
+    modifier: Modifier = Modifier, onHold: (Boolean) -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val currentEnabled by rememberUpdatedState(enabled)
+    val current by rememberUpdatedState(onHold)
+    Box(
+        modifier
+            .height(56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) color else color.copy(alpha = if (enabled) 0.18f else 0.06f))
+            .border(1.dp, color.copy(alpha = if (enabled) 0.8f else 0.2f), RoundedCornerShape(12.dp))
+            .pointerInput(Unit) {
+                detectTapGestures(onPress = {
+                    if (!currentEnabled) return@detectTapGestures
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    current(true)
+                    try { tryAwaitRelease() } finally { current(false) }
+                })
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            if (active) "TRANSMITTING" else label,
+            fontWeight = FontWeight.Bold,
+            color = if (active) Color.White else color.copy(alpha = if (enabled) 1f else 0.4f)
+        )
+    }
+}
+
+@Composable
+private fun RadioTab(s: RadioState, vm: QmxViewModel) {
+    val step by vm.stepHz.collectAsStateWithLifecycle()
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Tuning
+        Section("Tuning step") {
+            ChipRow(
+                listOf(10L to "10", 100L to "100", 1_000L to "1k", 10_000L to "10k", 100_000L to "100k"),
+                selected = step
+            ) { vm.setStep(it) }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            StepButton("−", s.connected) { vm.tuneSteps(-1) }
+            TuningKnob(enabled = s.connected) { vm.tuneSteps(it) }
+            StepButton("+", s.connected) { vm.tuneSteps(1) }
+        }
+
+        Section("Band") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Cat.bands.forEach { b ->
+                    val on = s.activeFreq in (b.cwHz - 300_000)..(b.digiHz + 400_000)
+                    FilterChip(selected = on, enabled = s.connected, onClick = { vm.setBand(b) }, label = { Text("${b.name}m") })
+                }
+                AssistChip(enabled = s.connected, onClick = { vm.bandDown() }, label = { Text("Band ▼") })
+                AssistChip(enabled = s.connected, onClick = { vm.bandUp() }, label = { Text("Band ▲") })
+            }
+        }
+
+        Section("Mode") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Cat.Mode.entries.forEach { m ->
+                    FilterChip(selected = s.mode == m.code, enabled = s.connected, onClick = { vm.setMode(m) }, label = { Text(m.label) })
+                }
+            }
+        }
+
+        Section("VFO") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = !s.split && !s.vfoB, enabled = s.connected, onClick = vm::vfoA, label = { Text("A") })
+                FilterChip(selected = s.vfoB, enabled = s.connected, onClick = vm::vfoB, label = { Text("B") })
+                FilterChip(selected = s.split, enabled = s.connected, onClick = vm::splitOn, label = { Text("Split") })
+                AssistChip(enabled = s.connected, onClick = vm::copyAtoB, label = { Text("A → B") })
+                AssistChip(enabled = s.connected, onClick = vm::swapAB, label = { Text("A ⇄ B") })
+            }
+        }
+
+        Section("RIT  ${if (s.ritOn) "%+d Hz".format(s.ritHz) else "off"}") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Switch(checked = s.ritOn, enabled = s.connected, onCheckedChange = vm::setRit)
+                OutlinedButton(enabled = s.connected, onClick = { vm.ritBy(-50) }) { Text("−50") }
+                OutlinedButton(enabled = s.connected, onClick = { vm.ritBy(-10) }) { Text("−10") }
+                OutlinedButton(enabled = s.connected, onClick = { vm.ritBy(10) }) { Text("+10") }
+                OutlinedButton(enabled = s.connected, onClick = { vm.ritBy(50) }) { Text("+50") }
+            }
+            TextButton(enabled = s.connected, onClick = vm::clearRit) { Text("Clear RIT") }
+        }
+
+        Section("Volume (AF gain)  ${s.afGainQdb?.let { "%.2f dB".format(it / 4.0) } ?: "--"}") {
+            SendOnRelease(s.afGainQdb ?: 0, 0..240, s.connected) { vm.setAfGain(it) }
+        }
+        Section("RF gain  ${s.rfGainDb?.let { "$it dB" } ?: "--"}") {
+            SendOnRelease(s.rfGainDb ?: 0, 0..80, s.connected) { vm.setRfGain(it) }
+        }
+
+        ToolsSection(s, vm)
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun ToolsSection(s: RadioState, vm: QmxViewModel) {
+    val watchdog by vm.catWatchdog.collectAsStateWithLifecycle()
+    val lcd by vm.showLcd.collectAsStateWithLifecycle()
+    var confirmOff by remember { mutableStateOf(false) }
+    Section("Tools") {
+        SettingSwitch(
+            "TX watchdog",
+            "The QMX returns to receive if the phone stops talking to it (CAT timeout 10 s)",
+            watchdog
+        ) { vm.setBool("watchdog", vm.catWatchdog, it) }
+        SettingSwitch("Mirror QMX LCD", "Show the radio's own 16×2 display", lcd) { vm.setBool("lcd", vm.showLcd, it) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(enabled = s.connected, onClick = vm::syncClock) { Text("Set QMX clock (UTC)") }
+            OutlinedButton(enabled = s.connected && s.swrLocked, onClick = vm::resetSwrLock) { Text("Reset SWR lock") }
+            OutlinedButton(
+                enabled = s.connected, onClick = { confirmOff = true },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = TxRed)
+            ) { Text("Power off QMX") }
+        }
+    }
+    if (confirmOff) AlertDialog(
+        onDismissRequest = { confirmOff = false },
+        title = { Text("Power off the QMX?") },
+        text = { Text("Sends PS0;. You will need to switch it back on at the radio.") },
+        confirmButton = { TextButton(onClick = { confirmOff = false; vm.powerOff() }) { Text("Power off") } },
+        dismissButton = { TextButton(onClick = { confirmOff = false }) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun CwTab(s: RadioState, vm: QmxViewModel) {
+    val mems by vm.memories.collectAsStateWithLifecycle()
+    val compat by vm.ts480KyCompat.collectAsStateWithLifecycle()
+    val decoder by vm.cwDecoder.collectAsStateWithLifecycle()
+    var text by rememberSaveable { mutableStateOf("") }
+    var editMem by remember { mutableIntStateOf(-1) }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (s.mode != 3 && s.mode != 7 && s.connected) {
+            Text("The radio is not in CW mode.", color = Amber, fontSize = 13.sp)
+            Button(onClick = { vm.setMode(Cat.Mode.CW) }) { Text("Switch to CW") }
+        }
+        Section("Keyer speed  ${s.wpm?.let { "$it WPM" } ?: "--"}") {
+            SendOnRelease(s.wpm ?: 20, 5..45, s.connected) { vm.setWpm(it) }
+        }
+        Section("Send text") {
+            OutlinedTextField(
+                value = text, onValueChange = { text = it.uppercase().replace(";", "") },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("Type a message to key") },
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { vm.sendCw(text); text = "" }),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                Button(enabled = s.connected && text.isNotBlank(), onClick = { vm.sendCw(text); text = "" }) { Text("Send") }
+                OutlinedButton(
+                    enabled = s.connected, onClick = vm::abortCw,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TxRed)
+                ) { Text("Stop") }
+            }
+        }
+        Section("Memories (tap to send, long-press to edit)") {
+            mems.forEachIndexed { i, m ->
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF262B31))
+                        .combinedClickable(
+                            enabled = true,
+                            onClick = { if (s.connected) vm.sendCw(m) },
+                            onLongClick = { editMem = i }
+                        )
+                        .padding(12.dp)
+                ) {
+                    Text("M${i + 1}  $m", fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                }
+            }
+        }
+        Section("Decoded CW") {
+            SettingSwitch("CW decoder", "Read the QMX's built-in decoder (CW mode only)", decoder) {
+                vm.setBool("decoder", vm.cwDecoder, it)
+            }
+            Text(
+                s.cwDecoded.ifEmpty { "…" },
+                fontFamily = FontFamily.Monospace,
+                color = LcdText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 80.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Lcd)
+                    .padding(10.dp)
+            )
+            TextButton(onClick = vm::clearDecoded) { Text("Clear") }
+        }
+        SettingSwitch(
+            "TS-480 KY compatibility",
+            "Turn on only if 'KY TS480 compatibility' is enabled in the QMX System config menu",
+            compat
+        ) { vm.setBool("kycompat", vm.ts480KyCompat, it) }
+        Spacer(Modifier.height(24.dp))
+    }
+    if (editMem >= 0) {
+        var t by remember(editMem) { mutableStateOf(mems[editMem]) }
+        AlertDialog(
+            onDismissRequest = { editMem = -1 },
+            title = { Text("Memory M${editMem + 1}") },
+            text = {
+                OutlinedTextField(
+                    t, { t = it.uppercase().replace(";", "") },
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters)
+                )
+            },
+            confirmButton = { TextButton(onClick = { vm.saveMemory(editMem, t); editMem = -1 }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { editMem = -1 }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun ConsoleTab(vm: QmxViewModel) {
+    val log by vm.log.collectAsStateWithLifecycle()
+    val s by vm.state.collectAsStateWithLifecycle()
+    var cmd by rememberSaveable { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    LaunchedEffect(log.size) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size - 1) }
+    Column(Modifier.fillMaxSize().padding(12.dp)) {
+        Text(
+            "Send any CAT command, e.g. VN; FA; MD3; KS022; MMAUDIO|AGC SETTINGS|THRESHOLD S;",
+            fontSize = 12.sp, color = Color.Gray
+        )
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF0C0E10))
+                .padding(8.dp)
+        ) {
+            items(log) { l ->
+                Text(
+                    (if (l.out) "> " else "< ") + l.text,
+                    fontFamily = FontFamily.Monospace, fontSize = 13.sp,
+                    color = if (l.out) Amber else LcdText
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                cmd, { cmd = it.replace("\n", "") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                placeholder = { Text("FA;") },
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { vm.rawCommand(cmd); cmd = "" })
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(enabled = s.connected, onClick = { vm.rawCommand(cmd); cmd = "" }) { Text("Send") }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ widgets
+
+@Composable
+private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column {
+        Text(title, fontSize = 13.sp, color = Color.Gray, modifier = Modifier.padding(bottom = 6.dp))
+        content()
+    }
+}
+
+@Composable
+private fun ChipRow(options: List<Pair<Long, String>>, selected: Long, onSelect: (Long) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { (v, l) ->
+            FilterChip(selected = v == selected, onClick = { onSelect(v) }, label = { Text(l) })
+        }
+    }
+}
+
+@Composable
+private fun StepButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    FilledTonalButton(
+        onClick = onClick, enabled = enabled,
+        modifier = Modifier.size(64.dp), shape = CircleShape, contentPadding = PaddingValues(0.dp)
+    ) { Text(label, fontSize = 28.sp) }
+}
+
+@Composable
+private fun SettingSwitch(title: String, desc: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 15.sp)
+            Text(desc, fontSize = 12.sp, color = Color.Gray)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+/** A slider that follows the radio's value but only sends a command when released. */
+@Composable
+private fun SendOnRelease(value: Int, range: IntRange, enabled: Boolean, onSet: (Int) -> Unit) {
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    Slider(
+        value = dragging ?: value.toFloat().coerceIn(range.first.toFloat(), range.last.toFloat()),
+        onValueChange = { dragging = it },
+        onValueChangeFinished = { dragging?.let { onSet(it.roundToInt()) }; dragging = null },
+        valueRange = range.first.toFloat()..range.last.toFloat(),
+        enabled = enabled,
+    )
+}
+
+/** Rotary knob: drag in a circle; 36 detents per turn, each one tuning step. */
+@Composable
+private fun TuningKnob(enabled: Boolean, onSteps: (Int) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    var angle by remember { mutableFloatStateOf(0f) }
+    val currentOnSteps by rememberUpdatedState(onSteps)
+    val detent = 10f
+    Canvas(
+        Modifier
+            .size(170.dp)
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                var last = 0f
+                var acc = 0f
+                detectDragGestures(
+                    onDragStart = { p ->
+                        last = atan2(p.y - size.height / 2f, p.x - size.width / 2f) * 180f / PI.toFloat()
+                        acc = 0f
+                    },
+                    onDrag = { change, _ ->
+                        val p = change.position
+                        val a = atan2(p.y - size.height / 2f, p.x - size.width / 2f) * 180f / PI.toFloat()
+                        var d = a - last
+                        if (d > 180f) d -= 360f
+                        if (d < -180f) d += 360f
+                        last = a
+                        acc += d
+                        angle += d
+                        val steps = (acc / detent).toInt()
+                        if (steps != 0) {
+                            acc -= steps * detent
+                            currentOnSteps(steps)
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        change.consume()
+                    }
+                )
+            }
+    ) {
+        val r = size.minDimension / 2f
+        val c = center
+        drawCircle(Color(0xFF2A2F35), r)
+        drawCircle(Color(0xFF3A4048), r * 0.86f)
+        drawCircle(if (enabled) Amber.copy(alpha = 0.5f) else Color.DarkGray, r, style = Stroke(3f))
+        for (i in 0 until 36) {
+            val t = ((i * 10f + angle) * PI / 180f).toFloat()
+            drawLine(
+                Color(0xFF555C66),
+                Offset(c.x + cos(t) * r * 0.88f, c.y + sin(t) * r * 0.88f),
+                Offset(c.x + cos(t) * r * 0.97f, c.y + sin(t) * r * 0.97f),
+                strokeWidth = 2f
+            )
+        }
+        val t = ((angle - 90f) * PI / 180f).toFloat()
+        drawCircle(
+            if (enabled) Amber else Color.Gray, r * 0.09f,
+            Offset(c.x + cos(t) * r * 0.62f, c.y + sin(t) * r * 0.62f)
+        )
+        drawLine(Color(0xFF22262B), Offset(c.x - r * 0.15f, c.y), Offset(c.x + r * 0.15f, c.y), 4f, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun FreqDialog(current: Long, onDismiss: () -> Unit, onSet: (Long) -> Unit) {
+    var text by remember { mutableStateOf(if (current > 0) "%.3f".format(current / 1000.0) else "") }
+    val parsed = Cat.parseUserFreq(text)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Frequency") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    text, { text = it },
+                    singleLine = true,
+                    suffix = { Text("kHz") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { parsed?.let(onSet) })
+                )
+                Text(
+                    parsed?.let { Cat.formatFreq(it) + " Hz" } ?: "Enter kHz (7074) or MHz (7.074)",
+                    fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+        },
+        confirmButton = { TextButton(enabled = parsed != null, onClick = { parsed?.let(onSet) }) { Text("Set") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}

@@ -1,0 +1,42 @@
+# Pocket QMX
+
+An Android app that controls a QRP Labs QMX / QMX+ transceiver over USB-C, using the radio's CAT command set
+(QMX CAT programming manual, firmware 1_04_004).
+
+Install the APK, then connect the QMX to the phone with a USB-C **data** cable (an OTG cable or a C-to-C data cable).
+Android offers to open Pocket QMX. Tick "always" and the app connects automatically every time you plug in.
+
+## Features
+- Large frequency display: tap it to type a frequency (7074, 7.074 or 7074000)
+- Rotary tuning knob with haptic detents, ± step buttons, steps from 10 Hz to 100 kHz
+- Band buttons from 160 m to 6 m: a band button goes to the CW or FT8 frequency for the current mode. Band ▲/▼ use the QMX's own band table.
+- Modes: LSB, USB, CW, CW-R, AM, DIGI
+- VFO A / B / Split, A→B, A⇄B swap
+- RIT on/off, ±10/±50 Hz, clear
+- S-meter while receiving, and output power and SWR while transmitting
+- A live mirror of the QMX's 16×2 LCD
+- AF (volume) and RF gain sliders
+- Hold-to-PTT and hold-to-TUNE (SWR tune mode, MD8): the radio transmits only while your finger is on the button
+- CW keyer: WPM slider, typed messages, 4 editable memories (long-press to edit), and output from the QMX's built-in CW decoder
+- Raw CAT console for any command, including `MM` menu get/set
+- Set the QMX clock to UTC, reset the SWR lock, power off the QMX
+
+## Safety behaviour
+- The DTR and RTS lines are held low, because QMX firmware can key CW/PTT from DTR.
+- The app never sends CR/LF, because a carriage return switches the QMX port into terminal mode.
+- `RX;` is sent when you release PTT or TUNE, when the app goes to the background, and when the app disconnects.
+- The optional TX watchdog (on by default) sets the QMX CAT timeout to 10 s (`QC10;QB1;`), so the radio drops out of
+  transmit if the phone or cable goes away. This is a session-only setting and is not saved to the radio's EEPROM.
+
+## Build
+Requires JDK 17+ and the Android SDK (platform 36).
+
+    ./gradlew assembleRelease
+    # -> app/build/outputs/apk/release/app-release.apk
+
+The release build is signed with the debug key so it installs directly. Use your own keystore if you distribute it.
+
+## Code
+- `Cat.kt`: CAT protocol helpers (IF parsing, command builders). Unit tested in `app/src/test`.
+- `QmxViewModel.kt`: USB serial connection (usb-serial-for-android), polling, and radio state
+- `MainActivity.kt`: Jetpack Compose UI
