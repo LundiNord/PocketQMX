@@ -202,7 +202,7 @@ private fun Display(s: RadioState, vm: QmxViewModel) {
                 fontFamily = FontFamily.Monospace,
                 fontSize = 44.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (s.tx) TxRed else Amber,
+                color = if (s.tx || s.tuning) TxRed else Amber,
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -221,7 +221,7 @@ private fun Display(s: RadioState, vm: QmxViewModel) {
                 )
             }
             Spacer(Modifier.height(8.dp))
-            if (s.tx) {
+            if (s.tx || s.tuning) {
                 Meter("PWR", ((s.powerW ?: 0.0) / 10.0).toFloat(), s.powerW?.let { "%.1f W".format(it) } ?: "--", TxRed)
                 Spacer(Modifier.height(4.dp))
                 Meter(

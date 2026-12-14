@@ -299,7 +299,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                         rxVfo = i.rxVfo, split = i.split, ritOn = i.ritOn, ritHz = i.ritHz,
                     )
                     if (!recentlyTuned) s = s.copy(opFreq = i.freq)
-                    if (!i.tx) s = s.copy(powerW = null, swr = null)
+                    if (!i.tx && !it.tuning) s = s.copy(powerW = null, swr = null)
                     s
                 }
             }
@@ -335,7 +335,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                 if (!quiet) {
                     val q = StringBuilder("IF;SM;")
                     if (tick % 2 == 0) q.append("FA;FB;")
-                    if (s.tx) q.append("PC;SW;")
+                    if (s.tx || s.tuning) q.append("PC;SW;")
                     if (showLcd.value && tick % 2 == 1) q.append("LC;")
                     if (cwDecoder.value && (s.mode == 3 || s.mode == 7)) q.append("TB;")
                     if (tick % 8 == 0) q.append("AG;RG;KS;SR;")
@@ -441,7 +441,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.connected) return
         if (on) {
             modeBeforeTune = s.mode
-            _state.update { it.copy(tuning = true) }
+            _state.update { it.copy(tuning = true, powerW = null, swr = null) }
             user("MD8;")
         } else {
             _state.update { it.copy(tuning = false) }
