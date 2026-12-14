@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -84,7 +85,7 @@ class AudioBridge(context: Context) {
     private fun label(d: AudioDeviceInfo): String = when (d.type) {
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Phone speaker"
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Phone earpiece"
-        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Phone microphone" + (d.address.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Phone microphone" + (if (Build.VERSION.SDK_INT >= 28) d.address.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "" else "")
         AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired headset"
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Wired headphones"
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth: ${d.productName}"

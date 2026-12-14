@@ -20,7 +20,8 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
 - CW keyer: WPM slider, typed messages, 4 editable memories (long-press to edit), and output from the QMX's built-in CW decoder
 - Phone audio: the QMX's USB sound card plays through the phone speaker, headphones or Bluetooth, and the phone mic
   transmits SSB through the QMX (PTT sends `SS0;TX;`). Includes volume, mic gain and level meters.
-  Audio pauses when the app is in the background.
+  Audio keeps playing in the background and with the screen off, via a foreground service whose notification
+  shows the frequency and mode and has a Stop button.
 - Raw CAT console for any command, including `MM` menu get/set
 - Set the QMX clock to UTC, reset the SWR lock, power off the QMX
 

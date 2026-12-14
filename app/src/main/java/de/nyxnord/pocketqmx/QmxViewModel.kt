@@ -90,7 +90,6 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     val phoneMicTx = MutableStateFlow(prefs.getBoolean("phonemic", true))
     val rxGain = MutableStateFlow(audio.rxGain)
     val micGain = MutableStateFlow(audio.micGain)
-    private var audioPaused = false
 
     val memories = MutableStateFlow(
         (0 until 4).map { prefs.getString("mem$it", DEFAULT_MEMS[it]) ?: "" }
@@ -131,12 +130,22 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         }
         ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         viewModelScope.launch(Dispatchers.IO) { freqSender() }
+        viewModelScope.launch { AudioService.stopEvents.collect { setAudio(false) } }
+        // Keep the background notification showing the current frequency and mode.
+        viewModelScope.launch {
+            var last = ""
+            state.collect { s ->
+                val text = notificationText(s)
+                if (audioOn.value && text != last) { last = text; AudioService.update(getApplication(), text) }
+            }
+        }
     }
 
     override fun onCleared() {
         getApplication<Application>().unregisterReceiver(receiver)
         disconnect("Closed")
         audio.release()
+        AudioService.stop(getApplication())
     }
 
     // ---------------------------------------------------------------- connection
@@ -486,14 +495,27 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- audio
 
+    /**
+     * Audio runs under a foreground service so it keeps playing with the app in the
+     * background or the screen off (Android blocks background capture otherwise).
+     * Must be switched on while the app is visible.
+     */
     fun setAudio(on: Boolean) {
         audioOn.value = on
-        if (on) { audio.refreshDevices(); audio.start() } else audio.stop()
+        val app = getApplication<Application>()
+        if (on) {
+            AudioService.start(app, notificationText(_state.value))
+            audio.refreshDevices()
+            audio.start()
+        } else {
+            audio.stop()
+            AudioService.stop(app)
+        }
     }
 
-    /** Android silences capture in the background, so pause with the activity. */
-    fun audioPause() { if (audioOn.value) { audioPaused = true; audio.stop() } }
-    fun audioResume() { if (audioPaused && audioOn.value) { audioPaused = false; audio.start() } }
+    private fun notificationText(s: RadioState): String =
+        if (!s.connected) "Radio audio on (CAT not connected)"
+        else "${Cat.formatFreq(s.activeFreq)}  ${Cat.Mode.of(s.mode)?.label ?: ""}".trim()
 
     fun setOutput(id: Int) { audio.outputId = id; audio.refreshDevices() }
     fun setMic(id: Int) { audio.micId = id; audio.refreshDevices() }

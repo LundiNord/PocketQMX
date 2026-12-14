@@ -3,6 +3,7 @@ package de.nyxnord.pocketqmx
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
@@ -101,9 +102,6 @@ class MainActivity : ComponentActivity() {
         if (s.ptt) vm.ptt(false)
         if (s.tuning) vm.tune(false)
     }
-
-    override fun onStart() { super.onStart(); vm.audioResume() }
-    override fun onStop() { super.onStop(); vm.audioPause() }
 }
 
 @Composable
@@ -548,15 +546,24 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
     val micGain by vm.micGain.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
     var denied by remember { mutableStateOf(false) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+    // Mic permission is required; notification permission (Android 13+) is optional:
+    // without it the background service still runs, the notification is just hidden.
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        val ok = res[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         denied = !ok
         if (ok) vm.setAudio(true)
     }
     fun enable(v: Boolean) {
         if (!v) return vm.setAudio(false)
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-            vm.setAudio(true)
-        else permission.launch(Manifest.permission.RECORD_AUDIO)
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isEmpty()) vm.setAudio(true) else permission.launch(needed.toTypedArray())
     }
 
     Column(
@@ -568,8 +575,9 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
     ) {
         SettingSwitch(
             "Phone audio",
-            if (a.radioFound) "QMX sound card: ${a.radioName.ifBlank { "found" }}"
-            else "QMX sound card not detected yet (plug in the radio)",
+            (if (a.radioFound) "QMX sound card: ${a.radioName.ifBlank { "found" }}"
+            else "QMX sound card not detected yet (plug in the radio)") +
+                ". Keeps playing in the background and with the screen off.",
             on
         ) { enable(it) }
         if (denied) Text("Microphone permission is needed to capture the radio's audio.", color = TxRed, fontSize = 13.sp)
