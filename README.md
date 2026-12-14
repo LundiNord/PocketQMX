@@ -53,3 +53,6 @@ The release build is signed with the debug key so it installs directly. Use your
 - `Cat.kt`: CAT protocol helpers (IF parsing, command builders). Unit tested in `app/src/test`.
 - `QmxViewModel.kt`: USB serial connection (usb-serial-for-android), polling, and radio state
 - `MainActivity.kt`: Jetpack Compose UI
+
+## License
+MIT, see [LICENSE](LICENSE).
