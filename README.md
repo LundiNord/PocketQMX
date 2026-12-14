@@ -22,6 +22,10 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
   transmits SSB through the QMX (PTT sends `SS0;TX;`). Includes volume, mic gain and level meters.
   Audio keeps playing in the background and with the screen off, via a foreground service whose notification
   shows the frequency and mode and has a Stop button.
+- German band notice: a warning appears when the transmit frequency (VFO B in split) is outside the bands
+  allowed for your licence class (A, E or N) under AFuV Anlage 1 (BGBl. 2024 I Nr. 175), or when the signal
+  for the current mode would cross a band edge. It checks frequency limits only, not power or bandwidth limits.
+  It is an aid only: you are responsible for staying within your licence.
 - Raw CAT console for any command, including `MM` menu get/set
 - Set the QMX clock to UTC, reset the SWR lock, power off the QMX
 

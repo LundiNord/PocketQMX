@@ -117,6 +117,7 @@ fun App(vm: QmxViewModel) {
     ) {
         TopBar(s, vm)
         Display(s, vm)
+        BandNotice(s, vm)
         TxBar(s, vm)
         TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
             listOf("Radio", "Audio", "CW", "Console").forEachIndexed { i, t ->
@@ -250,6 +251,43 @@ private fun Display(s: RadioState, vm: QmxViewModel) {
     }
     if (editing) FreqDialog(s.activeFreq, onDismiss = { editing = false }) {
         vm.setFrequency(it); editing = false
+    }
+}
+
+/** Warns when the transmit frequency is not legal in Germany for the chosen licence class. */
+@Composable
+private fun BandNotice(s: RadioState, vm: QmxViewModel) {
+    val enabled by vm.bandWarning.collectAsStateWithLifecycle()
+    val licence by vm.licence.collectAsStateWithLifecycle()
+    if (!enabled || !s.connected) return
+    val txFreq = if (s.split) s.freqB else s.activeFreq
+    if (txFreq <= 0) return
+    val mode = Cat.Mode.of(s.mode)?.label ?: ""
+    val text = when (val r = BandPlan.check(txFreq, s.mode, licence)) {
+        is BandPlan.Result.Inside -> return
+        BandPlan.Result.Outside ->
+            "${Cat.formatFreq(txFreq)} is outside the German amateur bands. Do not transmit here."
+        is BandPlan.Result.WrongClass ->
+            "${r.band.name} is not allowed for ${licence.label} in Germany. Do not transmit here."
+        is BandPlan.Result.NearEdge ->
+            "Too close to the ${r.band.name} band edge: a $mode signal here extends outside the band."
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(TxRed.copy(alpha = 0.18f))
+            .border(1.dp, TxRed, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("⚠", color = TxRed, fontSize = 18.sp)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            (if (s.split) "TX (VFO B): " else "") + text,
+            color = Color(0xFFFFCDD2), fontSize = 13.sp, lineHeight = 17.sp
+        )
     }
 }
 
@@ -421,6 +459,18 @@ private fun ToolsSection(s: RadioState, vm: QmxViewModel) {
             "The QMX returns to receive if the phone stops talking to it (CAT timeout 10 s)",
             watchdog
         ) { vm.setBool("watchdog", vm.catWatchdog, it) }
+        val bandWarn by vm.bandWarning.collectAsStateWithLifecycle()
+        val licence by vm.licence.collectAsStateWithLifecycle()
+        SettingSwitch(
+            "German band warning",
+            "Notice when the transmit frequency is outside the bands allowed for your licence class (AFuV Anlage 1)",
+            bandWarn
+        ) { vm.setBool("bandwarn", vm.bandWarning, it) }
+        if (bandWarn) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+            BandPlan.LicenceClass.entries.forEach { c ->
+                FilterChip(selected = licence == c, onClick = { vm.setLicence(c) }, label = { Text(c.label) })
+            }
+        }
         SettingSwitch("Mirror QMX LCD", "Show the radio's own 16×2 display", lcd) { vm.setBool("lcd", vm.showLcd, it) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(enabled = s.connected, onClick = vm::syncClock) { Text("Set QMX clock (UTC)") }

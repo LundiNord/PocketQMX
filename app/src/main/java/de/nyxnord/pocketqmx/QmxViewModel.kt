@@ -81,6 +81,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     val catWatchdog = MutableStateFlow(prefs.getBoolean("watchdog", true))
     val cwDecoder = MutableStateFlow(prefs.getBoolean("decoder", true))
     val showLcd = MutableStateFlow(prefs.getBoolean("lcd", true))
+    val bandWarning = MutableStateFlow(prefs.getBoolean("bandwarn", true))
+    val licence = MutableStateFlow(
+        runCatching { BandPlan.LicenceClass.valueOf(prefs.getString("licence", "A")!!) }.getOrDefault(BandPlan.LicenceClass.A)
+    )
     // Phone audio bridge (QMX USB sound card <-> phone speaker / mic)
     val audio = AudioBridge(app).apply {
         rxGain = prefs.getFloat("rxgain", 1f)
@@ -522,6 +526,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun setRxGain(g: Float) { rxGain.value = g; audio.rxGain = g; prefs.edit().putFloat("rxgain", g).apply() }
     fun setMicGain(g: Float) { micGain.value = g; audio.micGain = g; prefs.edit().putFloat("micgain", g).apply() }
     fun setPhoneMicTx(v: Boolean) { phoneMicTx.value = v; prefs.edit().putBoolean("phonemic", v).apply() }
+
+    fun setLicence(c: BandPlan.LicenceClass) { licence.value = c; prefs.edit().putString("licence", c.name).apply() }
 
     private fun setStatus(s: String) = _state.update { it.copy(status = s) }
 
