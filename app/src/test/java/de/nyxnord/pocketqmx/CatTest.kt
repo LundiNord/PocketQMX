@@ -44,4 +44,54 @@ class CatTest {
         assertNull(Cat.parseUserFreq("abc"))
     }
     @Test fun formatFreq() = assertEquals("7.074.000", Cat.formatFreq(7_074_000))
+
+    // ---- KY pacing
+    @Test fun kyReadyNormalMode() {
+        assertTrue(Cat.kyReady("2", false))     // buffer empty: a full chunk fits
+        assertFalse(Cat.kyReady("0", false))    // still sending: chunk could overflow the 80-char buffer
+        assertFalse(Cat.kyReady("1", false))
+        assertFalse(Cat.kyReady("", false))
+    }
+    @Test fun kyReadyTs480Mode() {
+        assertTrue(Cat.kyReady("0", true))
+        assertFalse(Cat.kyReady("1", true))
+    }
+    @Test fun kyChunksNeverExceedBuffer() {
+        for (compat in listOf(false, true)) {
+            val chunks = Cat.kyCommands("A".repeat(200), compat)
+            assertTrue(chunks.size > 1)
+            // the text part of each chunk must fit the QMX's 80-character KY buffer on its own
+            assertTrue(chunks.all { it.removePrefix("KY ").removeSuffix(";").length <= 80 })
+        }
+    }
+
+    // ---- firmware
+    @Test fun parsesFirmware() {
+        assertEquals(Cat.Firmware(1, 4, 4), Cat.parseFirmware("1_04_004QMX"))
+        assertEquals(Cat.Firmware(1, 0, 21), Cat.parseFirmware("1_00_021QMX"))
+        assertNull(Cat.parseFirmware(""))
+        assertNull(Cat.parseFirmware("garbage"))
+    }
+    @Test fun comparesFirmware() {
+        val old = Cat.parseFirmware("1_03_000QMX")!!
+        assertTrue(old < Cat.MIN_FIRMWARE)
+        assertTrue(Cat.parseFirmware("1_04_004QMX")!! >= Cat.MIN_FIRMWARE)
+        assertTrue(Cat.parseFirmware("1_10_000QMX")!! > Cat.MIN_FIRMWARE)   // numeric, not lexical
+        assertEquals("1_04_004", Cat.MIN_FIRMWARE.toString())
+    }
+    @Test fun radioStateFlagsOldFirmware() {
+        assertTrue(RadioState(firmware = "1_03_000QMX").firmwareTooOld)
+        assertFalse(RadioState(firmware = "1_04_004QMX").firmwareTooOld)
+        assertFalse(RadioState(firmware = "").firmwareTooOld)           // not known yet: no warning
+        assertFalse(RadioState(firmware = "weird").firmwareTooOld)
+    }
+
+    // ---- SSB source restore
+    @Test fun ssRestore() {
+        assertEquals("SS2;", Cat.ssRestoreCmd(2, true))     // external mic was selected
+        assertEquals("SS1;", Cat.ssRestoreCmd(1, true))
+        assertEquals("", Cat.ssRestoreCmd(0, true))         // was already USB
+        assertEquals("", Cat.ssRestoreCmd(null, true))      // unknown: leave alone
+        assertEquals("", Cat.ssRestoreCmd(2, false))        // never overridden
+    }
 }

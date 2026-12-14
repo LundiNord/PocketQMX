@@ -92,6 +92,38 @@ object Cat {
         return if (s.endsWith(";")) s else "$s;"
     }
 
+    /**
+     * Whether the QMX can take another KY chunk, from the reply body of a `KY;` query.
+     * TS-480 mode: 0 = buffer available. Normal mode: 2 = nothing being sent (buffer empty),
+     * which is the only state in which a full chunk is guaranteed to fit the 80-char buffer.
+     */
+    fun kyReady(replyBody: String, ts480Compat: Boolean): Boolean =
+        replyBody.trim() == if (ts480Compat) "0" else "2"
+
+    /** Firmware version as reported by VN, e.g. "1_04_004QMX" -> 1.4.4. */
+    data class Firmware(val major: Int, val minor: Int, val patch: Int) : Comparable<Firmware> {
+        override fun compareTo(other: Firmware) =
+            compareValuesBy(this, other, { it.major }, { it.minor }, { it.patch })
+
+        override fun toString() = "%d_%02d_%03d".format(java.util.Locale.ROOT, major, minor, patch)
+    }
+
+    /** The firmware the command set in this app is written for (README, CAT manual 1_04_004). */
+    val MIN_FIRMWARE = Firmware(1, 4, 4)
+
+    fun parseFirmware(vnBody: String): Firmware? {
+        val m = Regex("""(\d+)_(\d+)_(\d+)""").find(vnBody) ?: return null
+        val (a, b, c) = m.destructured
+        return Firmware(a.toIntOrNull() ?: return null, b.toIntOrNull() ?: return null, c.toIntOrNull() ?: return null)
+    }
+
+    /**
+     * Command that puts the SSB transmit source (SS) back after the app forced it to USB (SS0).
+     * Empty when nothing was overridden, the original is unknown, or it already was USB.
+     */
+    fun ssRestoreCmd(original: Int?, overridden: Boolean): String =
+        if (overridden && original != null && original in 1..2) "SS$original;" else ""
+
     /** Leading integer in a reply body, e.g. "063" -> 63, "0091" -> 91. */
     fun int(body: String): Int? = body.trim().takeWhile { it.isDigit() || it == '-' || it == '+' }
         .replace("+", "").toIntOrNull()

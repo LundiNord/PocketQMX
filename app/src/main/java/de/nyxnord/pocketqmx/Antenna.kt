@@ -7,7 +7,7 @@ object Antenna {
 
     data class Point(val hz: Long, val swr: Double?)
 
-    enum class Kind { OK, TOO_LONG, TOO_SHORT, BELOW_BAND, ABOVE_BAND, NO_RESONANCE, NO_DATA }
+    enum class Kind { OK, TOO_LONG, TOO_SHORT, BELOW_BAND, ABOVE_BAND, NO_RESONANCE, FLAT, NO_DATA }
 
     data class Verdict(
         val kind: Kind,
@@ -23,11 +23,32 @@ object Antenna {
     /** Above this, the dip is too shallow to call a resonance (matching or counterpoise problem). */
     const val MAX_USEFUL_SWR = 3.0
 
+    /** If the worst reading is within this factor of the best, there is no dip to find (dummy load, no antenna). */
+    const val FLAT_RATIO = 1.15
+
+    /** Readings closer than this to the minimum count as tied (the QMX reports SWR in 0.01 steps). */
+    private const val TIE = 0.005
+
+    /**
+     * Verdict for a finished sweep of [expected] points, or null while the sweep is incomplete:
+     * a stopped or aborted sweep ends at an arbitrary frequency, so its minimum is usually the
+     * last point and would be misread as "resonance above the band".
+     */
+    fun analyzeSweep(points: List<Point>, expected: Int, targetHz: Long, lengthMetres: Double?): Verdict? =
+        if (points.size < expected) null else analyze(points, targetHz, lengthMetres)
+
     fun analyze(points: List<Point>, targetHz: Long, lengthMetres: Double?): Verdict {
         val valid = points.filter { it.swr != null }.sortedBy { it.hz }
         if (valid.size < 3) return Verdict(Kind.NO_DATA)
-        val i = valid.indices.minBy { valid[it].swr!! }
-        val min = valid[i].swr!!
+        val min = valid.minOf { it.swr!! }
+        val max = valid.maxOf { it.swr!! }
+        if (max < min * FLAT_RATIO) return Verdict(Kind.FLAT, null, min, null)
+
+        // Ties (flat bottom of the dip): take the middle of the first run, not simply index 0.
+        val first = valid.indexOfFirst { it.swr!! <= min + TIE }
+        var end = first
+        while (end + 1 <= valid.lastIndex && valid[end + 1].swr!! <= min + TIE) end++
+        val i = (first + end) / 2
         val res = refine(valid, i)
 
         // Lowest SWR at the edge of the sweep: the real resonance is outside the band.

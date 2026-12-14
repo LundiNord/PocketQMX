@@ -119,6 +119,7 @@ fun App(vm: QmxViewModel) {
         TopBar(s, vm)
         Display(s, vm)
         BandNotice(s, vm)
+        FirmwareNotice(s)
         TxBar(s, vm)
         // Five tabs don't fit on narrow phones without wrapping; scroll instead.
         ScrollableTabRow(selectedTabIndex = tab, containerColor = Color.Transparent, edgePadding = 0.dp) {
@@ -292,6 +293,18 @@ private fun BandNotice(s: RadioState, vm: QmxViewModel) {
             color = Color(0xFFFFCDD2), fontSize = 13.sp, lineHeight = 17.sp
         )
     }
+}
+
+/** Warns when the radio's firmware predates the CAT commands this app relies on. */
+@Composable
+private fun FirmwareNotice(s: RadioState) {
+    if (!s.connected || !s.firmwareTooOld) return
+    Text(
+        "QMX firmware ${s.firmwareVersion} is older than ${Cat.MIN_FIRMWARE}, which this app is written for. " +
+            "Mode changes, band ▲/▼, power off and the antenna sweep may not work.",
+        color = Amber, fontSize = 13.sp, lineHeight = 17.sp,
+        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)
+    )
 }
 
 @Composable
@@ -861,6 +874,9 @@ private fun VerdictCard(v: Antenna.Verdict, targetHz: Long) {
         Antenna.Kind.NO_RESONANCE -> Triple("No clear resonance", TxRed,
             "The lowest SWR is $swr at $res. That is too high to trim by length: check the matching " +
                 "transformer, the counterpoise/coax and the connections first.")
+        Antenna.Kind.FLAT -> Triple("No dip in the SWR", Amber,
+            "The SWR stays around $swr across the whole sweep, so there is no resonance to measure. " +
+                "That looks like a dummy load, a missing antenna, or a very broadband match.")
         Antenna.Kind.NO_DATA -> Triple("Not enough readings", TxRed,
             "The sweep did not get enough SWR readings to judge the antenna.")
     }
@@ -884,7 +900,8 @@ private fun ConsoleTab(vm: QmxViewModel) {
     val s by vm.state.collectAsStateWithLifecycle()
     var cmd by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
-    LaunchedEffect(log.size) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size - 1) }
+    // Key on the newest line's id: the log is capped, so its size stops changing at the cap.
+    LaunchedEffect(log.lastOrNull()?.id) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size - 1) }
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Text(
             "Send any CAT command, e.g. VN; FA; MD3; KS022; MMAUDIO|AGC SETTINGS|THRESHOLD S;",
@@ -900,7 +917,7 @@ private fun ConsoleTab(vm: QmxViewModel) {
                 .background(Color(0xFF0C0E10))
                 .padding(8.dp)
         ) {
-            items(log) { l ->
+            items(log, key = { it.id }) { l ->
                 Text(
                     (if (l.out) "> " else "< ") + l.text,
                     fontFamily = FontFamily.Monospace, fontSize = 13.sp,

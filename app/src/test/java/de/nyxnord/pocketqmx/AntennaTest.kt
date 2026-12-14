@@ -54,4 +54,44 @@ class AntennaTest {
         assertEquals(21, p.size); assertEquals(7_002_000, p.first()); assertEquals(7_198_000, p.last())
         assertTrue(p.all { it % 100 == 0L })
     }
+
+    @Test fun flatLowSwrIsNotAnEdgeResonance() {
+        // dummy load: every reading identical; used to come out as "much too long"
+        val pts = Antenna.sweepPoints(7_002_000, 7_198_000, 21).map { Point(it, 1.0) }
+        assertEquals(Kind.FLAT, Antenna.analyze(pts, 7_100_000, 20.0).kind)
+    }
+
+    @Test fun flatHighSwrIsFlat() {
+        val pts = Antenna.sweepPoints(7_002_000, 7_198_000, 21).map { Point(it, 9.0 + (it % 200) / 10_000.0) }
+        assertEquals(Kind.FLAT, Antenna.analyze(pts, 7_100_000, null).kind)
+    }
+
+    @Test fun tiedMinimaUseTheMiddleOfThePlateau() {
+        val f = Antenna.sweepPoints(7_002_000, 7_198_000, 21)
+        // flat 1.10 bottom over points 8..12 (centre = 10), rising steeply on both sides
+        val pts = f.mapIndexed { i, hz -> Point(hz, if (i in 8..12) 1.10 else 1.10 + 0.5 * minOf(abs(i - 8), abs(i - 12))) }
+        val v = Antenna.analyze(pts, f[10], null)
+        assertEquals(Kind.OK, v.kind)
+        assertEquals(f[10].toDouble(), v.resonanceHz!!.toDouble(), 150.0)
+    }
+
+    @Test fun tiesAtTheEdgeStillMeanOutsideTheBand() {
+        val f = Antenna.sweepPoints(7_002_000, 7_198_000, 21)
+        val pts = f.mapIndexed { i, hz -> Point(hz, if (i <= 1) 1.2 else 1.2 + 0.3 * (i - 1)) }
+        assertEquals(Kind.BELOW_BAND, Antenna.analyze(pts, 7_100_000, null).kind)
+    }
+
+    @Test fun incompleteSweepGivesNoVerdict() {
+        val full = Antenna.sweepPoints(7_002_000, 7_198_000, 21)
+        // user pressed Stop after 8 points while the SWR was still falling towards the dip
+        val partial = full.take(8).mapIndexed { i, hz -> Point(hz, 4.0 - 0.3 * i) }
+        // analyze() alone would call this "resonance above the band"
+        assertEquals(Kind.ABOVE_BAND, Antenna.analyze(partial, 7_100_000, null).kind)
+        assertNull(Antenna.analyzeSweep(partial, expected = 21, targetHz = 7_100_000, lengthMetres = null))
+    }
+
+    @Test fun completeSweepGivesVerdict() {
+        val pts = sweep(7_100_000)
+        assertEquals(Kind.OK, Antenna.analyzeSweep(pts, expected = pts.size, targetHz = 7_100_000, lengthMetres = 20.0)!!.kind)
+    }
 }

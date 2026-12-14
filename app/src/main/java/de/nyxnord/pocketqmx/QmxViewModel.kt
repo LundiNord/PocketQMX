@@ -59,11 +59,15 @@ data class RadioState(
     val tuning: Boolean = false,
     val ptt: Boolean = false,
 ) {
+    /** Parsed from the VN reply; null until it arrives or if the format is unknown. */
+    val firmwareVersion get() = Cat.parseFirmware(firmware)
+    val firmwareTooOld get() = firmwareVersion?.let { it < Cat.MIN_FIRMWARE } == true
     val vfoB get() = rxVfo == 1 && !split
     val activeFreq get() = if (vfoB) freqB else freqA
 }
 
-data class LogLine(val out: Boolean, val text: String)
+/** [id] is unique and increasing, so the UI can follow the log even when it is capped. */
+data class LogLine(val id: Long, val out: Boolean, val text: String)
 
 data class SweepState(
     val running: Boolean = false,
@@ -113,6 +117,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile private var port: UsbSerialPort? = null
     private var ioManager: SerialInputOutputManager? = null
+    /** deviceName of the UsbDevice behind [port]; detach events for other devices are ignored. */
+    private var openDeviceName: String? = null
     private var pollJob: Job? = null
     private val rx = StringBuilder()
 
@@ -126,6 +132,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var lastRawPrefix: String? = null
     private var modeBeforeTune = 0
 
+    /** SSB transmit source (SS) the radio had at connect time, and whether PTT has forced it to USB. */
+    @Volatile private var ssOriginal: Int? = null
+    @Volatile private var ssOverridden = false
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val device = intent.usbDevice() ?: return
@@ -134,7 +144,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) open(device)
                     else setStatus("USB permission denied")
                 UsbManager.ACTION_USB_DEVICE_DETACHED ->
-                    if (_state.value.connected) disconnect("QMX unplugged")
+                    if (_state.value.connected && isSameUsbDevice(openDeviceName, device.deviceName))
+                        disconnect("QMX unplugged")
             }
         }
     }
@@ -214,6 +225,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             return setStatus("Open failed: ${e.message}")
         }
         port = p
+        openDeviceName = device.deviceName
         rx.setLength(0)
         ioManager = SerialInputOutputManager(p, object : SerialInputOutputManager.Listener {
             override fun onNewData(data: ByteArray) = onBytes(data)
@@ -232,7 +244,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val init = buildString {
-            append("VN;FA;FB;IF;AG;RG;KS;SR;")
+            append("VN;FA;FB;IF;AG;RG;KS;SS;")
             if (catWatchdog.value) append("QC10;QB1;")
         }
         send(init)
@@ -251,6 +263,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         ioManager?.stop()
         ioManager = null
         port = null
+        openDeviceName = null
+        cwQueue.clear()
+        cwJob?.cancel()
+        ssOverridden = false
         runCatching { p?.close() }
         _state.update { RadioState(status = reason) }
         // Audio belongs to the radio connection: stop it (and the background service) with it.
@@ -339,7 +355,13 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             "RG" -> Cat.int(body)?.let { v -> _state.update { it.copy(rfGainDb = v) } }
             "KS" -> Cat.int(body)?.let { v -> _state.update { it.copy(wpm = v) } }
             "SR" -> _state.update { it.copy(swrLocked = body.startsWith("1")) }
-            "VN" -> _state.update { it.copy(firmware = body) }
+            "VN" -> {
+                _state.update { it.copy(firmware = body) }
+                val v = Cat.parseFirmware(body)
+                if (v != null && v >= Cat.MIN_FIRMWARE) send("SR;")
+            }
+            "KY" -> kyReply = body
+            "SS" -> if (!ssOverridden) Cat.int(body)?.let { ssOriginal = it }
             "LC" -> _state.update { it.copy(lcd = body) }
             "TB" -> if (body.length >= 3) {
                 val n = body.substring(1, 3).toIntOrNull() ?: 0
@@ -350,6 +372,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    private fun srSupported(s: RadioState) = s.firmwareVersion != null && !s.firmwareTooOld
 
     private fun startPolling() {
         pollJob?.cancel()
@@ -364,7 +388,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                     if (s.tx || s.tuning) q.append("PC;SW;")
                     if (showLcd.value && tick % 2 == 1) q.append("LC;")
                     if (cwDecoder.value && (s.mode == 3 || s.mode == 7)) q.append("TB;")
-                    if (tick % 8 == 0) q.append("AG;RG;KS;SR;")
+                    // SR needs firmware 1_04_004; on older firmware it only produces "?;" replies.
+                    if (tick % 8 == 0) q.append(if (srSupported(s)) "AG;RG;KS;SR;" else "AG;RG;KS;")
                     send(q.toString())
                 }
                 tick++
@@ -454,9 +479,12 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         if (on) {
             if (mic) audio.setTransmit(true)
             // SS0 = take SSB transmit audio from USB (the phone).
+            if (mic) ssOverridden = true
             user(if (mic) "SS0;TX;" else "TX;")
         } else {
-            user("RX;IF;")
+            // Hand the transmit source back to what the radio had (e.g. its own microphone).
+            user("RX;" + Cat.ssRestoreCmd(ssOriginal, ssOverridden) + "IF;")
+            ssOverridden = false
             audio.setTransmit(false)
         }
     }
@@ -478,14 +506,51 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopAll() = send("RX;")
 
+    private val cwQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private var cwJob: Job? = null
+    @Volatile private var kyReply: String? = null
+
+    /**
+     * The QMX keeps only 80 characters of KY text and rejects a message that would overflow it,
+     * so a long text is sent chunk by chunk, each one only after the radio reports room.
+     */
     fun sendCw(text: String) {
         val cmds = Cat.kyCommands(text, ts480KyCompat.value)
         if (cmds.isEmpty()) return
-        addLog(true, cmds.joinToString(""))
-        user(cmds.joinToString(""))
+        cwQueue.addAll(cmds)
+        if (cwJob?.isActive != true) cwJob = viewModelScope.launch { pumpCw() }
     }
 
-    fun abortCw() = user(if (ts480KyCompat.value) "KY ${" ".repeat(24)};RX;" else "RX;")
+    private suspend fun pumpCw() {
+        while (true) {
+            val chunk = cwQueue.poll() ?: return
+            if (!waitForKyRoom()) {
+                cwQueue.clear()
+                addLog(false, "CW: the QMX did not free its text buffer; rest of the message dropped")
+                return
+            }
+            addLog(true, chunk)
+            user(chunk)
+        }
+    }
+
+    /** Polls `KY;` until the radio can take another chunk; false after 2 s without a usable reply. */
+    private suspend fun waitForKyRoom(): Boolean {
+        val compat = ts480KyCompat.value
+        repeat(14) {
+            kyReply = null
+            send("KY;")
+            delay(150)
+            if (kyReply?.let { Cat.kyReady(it, compat) } == true) return true
+        }
+        return false
+    }
+
+    fun abortCw() {
+        cwQueue.clear()
+        cwJob?.cancel()
+        user(if (ts480KyCompat.value) "KY ${" ".repeat(24)};RX;" else "RX;")
+    }
 
     fun saveMemory(i: Int, text: String) {
         memories.update { it.toMutableList().also { l -> l[i] = text } }
@@ -640,7 +705,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         running = false,
                         message = message ?: it.message,
-                        verdict = if (points.size >= 3) Antenna.analyze(points, targetHz, len) else null,
+                        verdict = Antenna.analyzeSweep(points, freqs.size, targetHz, len),
                     )
                 }
             }
@@ -657,14 +722,22 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun setStatus(s: String) = _state.update { it.copy(status = s) }
 
-    private fun addLog(out: Boolean, text: String) =
-        _log.update { (it + LogLine(out, text)).takeLast(300) }
+    private var logSeq = 0L
+
+    private fun addLog(out: Boolean, text: String) {
+        val line = LogLine(logSeq++, out, text)
+        _log.update { (it + line).takeLast(300) }
+    }
 
     companion object {
         const val ACTION_USB_PERMISSION = "de.nyxnord.pocketqmx.USB_PERMISSION"
         val DEFAULT_MEMS = listOf("CQ CQ DE N0CALL N0CALL K", "TU 5NN K", "QRZ?", "73 TU EE")
     }
 }
+
+/** True when a detach event is for the device we have open (and we have one). */
+internal fun isSameUsbDevice(openName: String?, detachedName: String?): Boolean =
+    openName != null && openName == detachedName
 
 @Suppress("DEPRECATION")
 private fun Intent.usbDevice(): UsbDevice? =
