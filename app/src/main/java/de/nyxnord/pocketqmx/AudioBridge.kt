@@ -1,0 +1,248 @@
+package de.nyxnord.pocketqmx
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Bridges audio between the QMX's USB sound card and the phone:
+ *  - receive: QMX USB audio in  -> phone speaker / headphones
+ *  - transmit: phone mic         -> QMX USB audio out (QMX SSB source "USB", CAT SS0;)
+ *
+ * Android normally routes everything to a USB sound card once one is attached,
+ * so each stream is pinned to its device with setPreferredDevice().
+ * Only one AudioRecord runs at a time: the radio while receiving, the mic while transmitting.
+ */
+class AudioBridge(context: Context) {
+
+    data class Dev(val id: Int, val name: String)
+
+    data class State(
+        val running: Boolean = false,
+        val radioFound: Boolean = false,
+        val radioName: String = "",
+        val outputs: List<Dev> = emptyList(),
+        val mics: List<Dev> = emptyList(),
+        val rxLevel: Float = 0f,
+        val micLevel: Float = 0f,
+        val transmitting: Boolean = false,
+        val error: String? = null,
+        val outputSel: Int = -1,
+        val micSel: Int = -1,
+    )
+
+    private val am = context.getSystemService(AudioManager::class.java)
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    @Volatile var outputId: Int = -1
+    @Volatile var micId: Int = -1
+    @Volatile var rxGain: Float = 1f
+    @Volatile var micGain: Float = 1f
+
+    @Volatile private var wantRun = false
+    @Volatile private var wantTx = false
+    private var thread: Thread? = null
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refreshDevices()
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refreshDevices()
+    }
+
+    init {
+        am.registerAudioDeviceCallback(deviceCallback, null)
+        refreshDevices()
+    }
+
+    fun release() {
+        stop()
+        am.unregisterAudioDeviceCallback(deviceCallback)
+    }
+
+    // ------------------------------------------------------------ devices
+
+    private fun isUsb(d: AudioDeviceInfo) = d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+        d.type == AudioDeviceInfo.TYPE_USB_HEADSET || d.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+
+    private fun radioIn() = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull(::isUsb)
+    private fun radioOut() = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull(::isUsb)
+
+    private fun label(d: AudioDeviceInfo): String = when (d.type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Phone speaker"
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Phone earpiece"
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Phone microphone" + (d.address.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired headset"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Wired headphones"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth: ${d.productName}"
+        AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth LE: ${d.productName}"
+        else -> d.productName.toString()
+    }
+
+    fun refreshDevices() {
+        val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter {
+            it.type in listOf(
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            )
+        }.map { Dev(it.id, label(it)) }
+        val mics = am.getDevices(AudioManager.GET_DEVICES_INPUTS).filter {
+            it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+        }.map { Dev(it.id, label(it)) }.distinctBy { it.name }
+        val radio = radioIn()
+        _state.update {
+            it.copy(
+                outputs = outs, mics = mics,
+                radioFound = radio != null && radioOut() != null,
+                radioName = radio?.productName?.toString() ?: "",
+            )
+        }
+        if (outs.none { it.id == outputId }) outputId = outs.firstOrNull()?.id ?: -1
+        if (mics.none { it.id == micId }) micId = mics.firstOrNull()?.id ?: -1
+        _state.update { it.copy(outputSel = outputId, micSel = micId) }
+    }
+
+    private fun device(id: Int, inputs: Boolean) =
+        am.getDevices(if (inputs) AudioManager.GET_DEVICES_INPUTS else AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.id == id }
+
+    // ------------------------------------------------------------ control
+
+    fun start() {
+        if (thread?.isAlive == true) return
+        wantRun = true
+        thread = Thread(::loop, "qmx-audio").apply { priority = Thread.MAX_PRIORITY; start() }
+    }
+
+    fun stop() {
+        wantRun = false
+        wantTx = false
+        thread?.join(1000)
+        thread = null
+        _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
+    }
+
+    /** Switch between listening to the radio and feeding the mic to the radio. */
+    fun setTransmit(on: Boolean) { wantTx = on }
+
+    // ------------------------------------------------------------ audio thread
+
+    private fun track(dev: AudioDeviceInfo?, usage: Int): AudioTrack {
+        val min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        return AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(usage)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder().setSampleRate(RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+            )
+            .setBufferSizeInBytes(max(min, FRAME * 2 * 4))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build().also { t -> dev?.let { t.preferredDevice = it }; t.play() }
+    }
+
+    @SuppressLint("MissingPermission") // checked by the caller before start()
+    private fun record(dev: AudioDeviceInfo?): AudioRecord {
+        val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        return AudioRecord.Builder()
+            .setAudioSource(MediaRecorder.AudioSource.MIC)
+            .setAudioFormat(
+                AudioFormat.Builder().setSampleRate(RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+            )
+            .setBufferSizeInBytes(max(min, FRAME * 2 * 4))
+            .build().also { r ->
+                dev?.let { r.preferredDevice = it }
+                r.startRecording()
+            }
+    }
+
+    private fun loop() {
+        var speaker: AudioTrack? = null
+        var toRadio: AudioTrack? = null
+        var rec: AudioRecord? = null
+        var recIsMic = false
+        var speakerId = -1
+        val buf = ShortArray(FRAME)
+        try {
+            _state.update { it.copy(running = true, error = null) }
+            while (wantRun) {
+                val tx = wantTx
+                // (Re)open the capture side when switching RX <-> TX.
+                if (rec == null || recIsMic != tx) {
+                    rec?.run { stop(); release() }
+                    rec = null
+                    val src = if (tx) device(micId, true) else radioIn()
+                    if (!tx && src == null) {
+                        _state.update { it.copy(error = "QMX sound card not found", radioFound = false) }
+                        Thread.sleep(500); continue
+                    }
+                    rec = record(src)
+                    recIsMic = tx
+                    _state.update { it.copy(transmitting = tx, error = null) }
+                }
+                if (tx && toRadio == null) {
+                    val out = radioOut()
+                    if (out == null) {
+                        _state.update { it.copy(error = "QMX sound card not found") }
+                        Thread.sleep(200); continue
+                    }
+                    toRadio = track(out, AudioAttributes.USAGE_MEDIA)
+                }
+                if (!tx && (speaker == null || speakerId != outputId)) {
+                    speaker?.run { stop(); release() }
+                    speakerId = outputId
+                    speaker = track(device(speakerId, false), AudioAttributes.USAGE_MEDIA)
+                }
+
+                val n = rec!!.read(buf, 0, buf.size)
+                if (n <= 0) continue
+                val gain = if (tx) micGain else rxGain
+                var peak = 0
+                for (i in 0 until n) {
+                    val v = (buf[i] * gain).roundToInt().coerceIn(-32768, 32767)
+                    buf[i] = v.toShort()
+                    peak = max(peak, abs(v))
+                }
+                val level = peak / 32768f
+                if (tx) {
+                    toRadio?.write(buf, 0, n)
+                    _state.update { it.copy(micLevel = level, rxLevel = 0f) }
+                } else {
+                    speaker?.write(buf, 0, n)
+                    _state.update { it.copy(rxLevel = level, micLevel = 0f) }
+                }
+            }
+        } catch (e: Exception) {
+            _state.update { it.copy(error = e.message ?: e.toString()) }
+        } finally {
+            runCatching { rec?.stop() }; rec?.release()
+            runCatching { speaker?.stop() }; speaker?.release()
+            runCatching { toRadio?.stop() }; toRadio?.release()
+            _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
+        }
+    }
+
+    companion object {
+        const val RATE = 48_000
+        const val FRAME = 480 // 10 ms
+    }
+}

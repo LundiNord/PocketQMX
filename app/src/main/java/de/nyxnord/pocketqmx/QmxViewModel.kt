@@ -81,6 +81,17 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     val catWatchdog = MutableStateFlow(prefs.getBoolean("watchdog", true))
     val cwDecoder = MutableStateFlow(prefs.getBoolean("decoder", true))
     val showLcd = MutableStateFlow(prefs.getBoolean("lcd", true))
+    // Phone audio bridge (QMX USB sound card <-> phone speaker / mic)
+    val audio = AudioBridge(app).apply {
+        rxGain = prefs.getFloat("rxgain", 1f)
+        micGain = prefs.getFloat("micgain", 1f)
+    }
+    val audioOn = MutableStateFlow(false)
+    val phoneMicTx = MutableStateFlow(prefs.getBoolean("phonemic", true))
+    val rxGain = MutableStateFlow(audio.rxGain)
+    val micGain = MutableStateFlow(audio.micGain)
+    private var audioPaused = false
+
     val memories = MutableStateFlow(
         (0 until 4).map { prefs.getString("mem$it", DEFAULT_MEMS[it]) ?: "" }
     )
@@ -125,6 +136,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         getApplication<Application>().unregisterReceiver(receiver)
         disconnect("Closed")
+        audio.release()
     }
 
     // ---------------------------------------------------------------- connection
@@ -403,7 +415,15 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun ptt(on: Boolean) {
         if (!_state.value.connected) return
         _state.update { it.copy(ptt = on) }
-        user(if (on) "TX;" else "RX;IF;")
+        val mic = audioOn.value && phoneMicTx.value
+        if (on) {
+            if (mic) audio.setTransmit(true)
+            // SS0 = take SSB transmit audio from USB (the phone).
+            user(if (mic) "SS0;TX;" else "TX;")
+        } else {
+            user("RX;IF;")
+            audio.setTransmit(false)
+        }
     }
 
     /** Hold-to-tune: SWR tune mode (MD8). Release exits and restores the previous mode. */
@@ -463,6 +483,23 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putBoolean(key, v).apply()
         if (key == "watchdog" && port != null) send(if (v) "QC10;QB1;" else "QB0;")
     }
+
+    // ---------------------------------------------------------------- audio
+
+    fun setAudio(on: Boolean) {
+        audioOn.value = on
+        if (on) { audio.refreshDevices(); audio.start() } else audio.stop()
+    }
+
+    /** Android silences capture in the background, so pause with the activity. */
+    fun audioPause() { if (audioOn.value) { audioPaused = true; audio.stop() } }
+    fun audioResume() { if (audioPaused && audioOn.value) { audioPaused = false; audio.start() } }
+
+    fun setOutput(id: Int) { audio.outputId = id; audio.refreshDevices() }
+    fun setMic(id: Int) { audio.micId = id; audio.refreshDevices() }
+    fun setRxGain(g: Float) { rxGain.value = g; audio.rxGain = g; prefs.edit().putFloat("rxgain", g).apply() }
+    fun setMicGain(g: Float) { micGain.value = g; audio.micGain = g; prefs.edit().putFloat("micgain", g).apply() }
+    fun setPhoneMicTx(v: Boolean) { phoneMicTx.value = v; prefs.edit().putBoolean("phonemic", v).apply() }
 
     private fun setStatus(s: String) = _state.update { it.copy(status = s) }
 

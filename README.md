@@ -18,6 +18,9 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
 - AF (volume) and RF gain sliders
 - Hold-to-PTT and hold-to-TUNE (SWR tune mode, MD8): the radio transmits only while your finger is on the button
 - CW keyer: WPM slider, typed messages, 4 editable memories (long-press to edit), and output from the QMX's built-in CW decoder
+- Phone audio: the QMX's USB sound card plays through the phone speaker, headphones or Bluetooth, and the phone mic
+  transmits SSB through the QMX (PTT sends `SS0;TX;`). Includes volume, mic gain and level meters.
+  Audio pauses when the app is in the background.
 - Raw CAT console for any command, including `MM` menu get/set
 - Set the QMX clock to UTC, reset the SWR lock, power off the QMX
 

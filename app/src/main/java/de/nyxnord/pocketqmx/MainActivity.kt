@@ -1,6 +1,12 @@
 package de.nyxnord.pocketqmx
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -95,6 +101,9 @@ class MainActivity : ComponentActivity() {
         if (s.ptt) vm.ptt(false)
         if (s.tuning) vm.tune(false)
     }
+
+    override fun onStart() { super.onStart(); vm.audioResume() }
+    override fun onStop() { super.onStop(); vm.audioPause() }
 }
 
 @Composable
@@ -112,15 +121,16 @@ fun App(vm: QmxViewModel) {
         Display(s, vm)
         TxBar(s, vm)
         TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
-            listOf("Radio", "CW", "Console").forEachIndexed { i, t ->
+            listOf("Radio", "Audio", "CW", "Console").forEachIndexed { i, t ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
             }
         }
         Box(Modifier.weight(1f)) {
             when (tab) {
                 0 -> RadioTab(s, vm)
-                1 -> CwTab(s, vm)
-                2 -> ConsoleTab(vm)
+                1 -> AudioTab(s, vm)
+                2 -> CwTab(s, vm)
+                3 -> ConsoleTab(vm)
             }
         }
     }
@@ -526,6 +536,94 @@ private fun CwTab(s: RadioState, vm: QmxViewModel) {
             confirmButton = { TextButton(onClick = { vm.saveMemory(editMem, t); editMem = -1 }) { Text("Save") } },
             dismissButton = { TextButton(onClick = { editMem = -1 }) { Text("Cancel") } }
         )
+    }
+}
+
+@Composable
+private fun AudioTab(s: RadioState, vm: QmxViewModel) {
+    val a by vm.audio.state.collectAsStateWithLifecycle()
+    val on by vm.audioOn.collectAsStateWithLifecycle()
+    val phoneMic by vm.phoneMicTx.collectAsStateWithLifecycle()
+    val rxGain by vm.rxGain.collectAsStateWithLifecycle()
+    val micGain by vm.micGain.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    var denied by remember { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        denied = !ok
+        if (ok) vm.setAudio(true)
+    }
+    fun enable(v: Boolean) {
+        if (!v) return vm.setAudio(false)
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            vm.setAudio(true)
+        else permission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        SettingSwitch(
+            "Phone audio",
+            if (a.radioFound) "QMX sound card: ${a.radioName.ifBlank { "found" }}"
+            else "QMX sound card not detected yet (plug in the radio)",
+            on
+        ) { enable(it) }
+        if (denied) Text("Microphone permission is needed to capture the radio's audio.", color = TxRed, fontSize = 13.sp)
+        a.error?.let { if (on) Text(it, color = Amber, fontSize = 13.sp) }
+
+        Section("Receive audio to") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                a.outputs.forEach { d ->
+                    FilterChip(selected = d.id == a.outputSel, onClick = { vm.setOutput(d.id) }, label = { Text(d.name) })
+                }
+            }
+        }
+        Section("Speaker volume  ×%.1f".format(rxGain)) {
+            Slider(value = rxGain, onValueChange = vm::setRxGain, valueRange = 0f..6f)
+            Meter("RX", a.rxLevel, if (a.running && !a.transmitting) "%.0f%%".format(a.rxLevel * 100) else "--", Color(0xFF66BB6A))
+        }
+
+        HorizontalDivider()
+
+        SettingSwitch(
+            "Transmit with phone mic",
+            "PTT sends the mic to the QMX over USB (sets SSB source to USB with SS0;). Use LSB or USB mode.",
+            phoneMic
+        ) { vm.setPhoneMicTx(it) }
+        if (phoneMic) {
+            Section("Microphone") {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    a.mics.forEach { d ->
+                        FilterChip(selected = d.id == a.micSel, onClick = { vm.setMic(d.id) }, label = { Text(d.name) })
+                    }
+                }
+            }
+            Section("Mic gain  ×%.1f".format(micGain)) {
+                Slider(value = micGain, onValueChange = vm::setMicGain, valueRange = 0f..6f)
+                Meter(
+                    "MIC", a.micLevel,
+                    if (a.transmitting) "%.0f%%".format(a.micLevel * 100) else "PTT",
+                    if (a.micLevel > 0.95f) TxRed else Amber
+                )
+            }
+            if (s.mode != 1 && s.mode != 2 && s.connected) {
+                Text("The radio is not in LSB/USB mode.", color = Amber, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.setMode(Cat.Mode.LSB) }) { Text("LSB") }
+                    OutlinedButton(onClick = { vm.setMode(Cat.Mode.USB) }) { Text("USB") }
+                }
+            }
+            Text(
+                "Tip: set mic gain so the meter peaks around 50–70% while talking; use the radio's SWR/power meter to check. " +
+                    "Receive audio is muted while transmitting, so there is no feedback.",
+                fontSize = 12.sp, color = Color.Gray
+            )
+        }
+        Spacer(Modifier.height(24.dp))
     }
 }
 
