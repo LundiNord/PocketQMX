@@ -101,6 +101,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         micGain = prefs.getFloat("micgain", 1f)
     }
     val audioOn = MutableStateFlow(false)
+    /** Audio was on when the radio disconnected: switch it back on when the radio reconnects. */
+    private var resumeAudioOnConnect = false
     val phoneMicTx = MutableStateFlow(prefs.getBoolean("phonemic", true))
     val rxGain = MutableStateFlow(audio.rxGain)
     val micGain = MutableStateFlow(audio.micGain)
@@ -144,7 +146,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         }
         ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         viewModelScope.launch(Dispatchers.IO) { freqSender() }
-        viewModelScope.launch { AudioService.stopEvents.collect { setAudio(false) } }
+        viewModelScope.launch { AudioService.stopEvents.collect { userSetAudio(false) } }
         // Keep the background notification showing the current frequency and mode.
         viewModelScope.launch {
             var last = ""
@@ -224,6 +226,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             .ifBlank { "USB %04X:%04X".format(device.vendorId, device.productId) }
         _state.update { RadioState(connected = true, status = "Connected", deviceName = name) }
         addLog(false, "Connected to $name")
+        if (resumeAudioOnConnect && !audioOn.value) {
+            resumeAudioOnConnect = false
+            setAudio(true)
+        }
 
         val init = buildString {
             append("VN;FA;FB;IF;AG;RG;KS;SR;")
@@ -247,6 +253,11 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         port = null
         runCatching { p?.close() }
         _state.update { RadioState(status = reason) }
+        // Audio belongs to the radio connection: stop it (and the background service) with it.
+        if (audioOn.value) {
+            resumeAudioOnConnect = true
+            setAudio(false)
+        }
     }
 
     /** Called from the Activity when launched by USB_DEVICE_ATTACHED. */
@@ -515,6 +526,12 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
      * background or the screen off (Android blocks background capture otherwise).
      * Must be switched on while the app is visible.
      */
+    /** The user switched audio on or off: that overrides any automatic resume. */
+    fun userSetAudio(on: Boolean) {
+        resumeAudioOnConnect = false
+        setAudio(on)
+    }
+
     fun setAudio(on: Boolean) {
         audioOn.value = on
         val app = getApplication<Application>()

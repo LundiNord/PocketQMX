@@ -605,10 +605,10 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
         val ok = res[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         denied = !ok
-        if (ok) vm.setAudio(true)
+        if (ok) vm.userSetAudio(true)
     }
     fun enable(v: Boolean) {
-        if (!v) return vm.setAudio(false)
+        if (!v) return vm.userSetAudio(false)
         val needed = buildList {
             if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 add(Manifest.permission.RECORD_AUDIO)
@@ -616,7 +616,7 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
                 ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                 add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (needed.isEmpty()) vm.setAudio(true) else permission.launch(needed.toTypedArray())
+        if (needed.isEmpty()) vm.userSetAudio(true) else permission.launch(needed.toTypedArray())
     }
 
     Column(
