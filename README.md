@@ -6,6 +6,23 @@ An Android app that controls a QRP Labs QMX / QMX+ transceiver over USB-C, using
 Install the APK, then connect the QMX to the phone with a USB-C **data** cable (an OTG cable or a C-to-C data cable).
 Android offers to open Pocket QMX. Tick "always" and the app connects automatically every time you plug in.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/radio.png" width="250" alt="Radio tab: frequency display, meters, LCD mirror, tuning knob and bands"><br><sub>Radio: tuning, bands and meters</sub></td>
+    <td align="center"><img src="docs/screenshots/audio.png" width="250" alt="Audio tab: QMX sound card to phone speaker, phone mic for SSB"><br><sub>Audio: phone speaker and mic</sub></td>
+    <td align="center"><img src="docs/screenshots/cw.png" width="250" alt="CW tab: memories and decoded CW"><br><sub>CW: memories and decoder</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/antenna.png" width="250" alt="Antenna tab: SWR sweep of 40 m with a too-long verdict"><br><sub>Antenna: end-fed trimming sweep</sub></td>
+    <td align="center"><img src="docs/screenshots/band-warning.png" width="250" alt="Notice when tuned outside the German amateur bands"><br><sub>German band notice</sub></td>
+    <td></td>
+  </tr>
+</table>
+
+<sub>Rendered from the app's own UI with example radio data.</sub>
+
 ## Features
 - Large frequency display: tap it to type a frequency (7074, 7.074 or 7074000)
 - Rotary tuning knob with haptic detents, ± step buttons, steps from 10 Hz to 100 kHz
