@@ -26,6 +26,11 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
   allowed for your licence class (A, E or N) under AFuV Anlage 1 (BGBl. 2024 I Nr. 175), or when the signal
   for the current mode would cross a band edge. It checks frequency limits only, not power or bandwidth limits.
   It is an aid only: you are responsible for staying within your licence.
+- Antenna tab for trimming end-fed antennas: sweeps a band in 21 steps, keying SWR tune mode (`MD8;`) briefly at each
+  step and reading the SWR. It finds the resonance from the SWR minimum and tells you whether the wire is too long
+  or too short for your target frequency. With the wire length entered, it also estimates how much to cut or add
+  (length scales with 1/f). Sweeps stay inside the legal band for your licence class. They stop on Stop, when the
+  app leaves the screen, or when the QMX's SWR protection trips, and afterwards restore your frequency and mode.
 - Raw CAT console for any command, including `MM` menu get/set
 - Set the QMX clock to UTC, reset the SWR lock, power off the QMX
 

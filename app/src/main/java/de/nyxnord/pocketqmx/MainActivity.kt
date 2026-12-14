@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         // Safety: never keep transmitting when the app leaves the screen.
         val s = vm.state.value
+        if (vm.sweeping) vm.stopSweep()
         if (s.ptt) vm.ptt(false)
         if (s.tuning) vm.tune(false)
     }
@@ -119,9 +120,10 @@ fun App(vm: QmxViewModel) {
         Display(s, vm)
         BandNotice(s, vm)
         TxBar(s, vm)
-        TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
-            listOf("Radio", "Audio", "CW", "Console").forEachIndexed { i, t ->
-                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
+        // Five tabs don't fit on narrow phones without wrapping; scroll instead.
+        ScrollableTabRow(selectedTabIndex = tab, containerColor = Color.Transparent, edgePadding = 0.dp) {
+            listOf("Radio", "Audio", "CW", "Antenna", "Console").forEachIndexed { i, t ->
+                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t, maxLines = 1, softWrap = false) })
             }
         }
         Box(Modifier.weight(1f)) {
@@ -129,7 +131,8 @@ fun App(vm: QmxViewModel) {
                 0 -> RadioTab(s, vm)
                 1 -> AudioTab(s, vm)
                 2 -> CwTab(s, vm)
-                3 -> ConsoleTab(vm)
+                3 -> AntennaTab(s, vm)
+                4 -> ConsoleTab(vm)
             }
         }
     }
@@ -682,6 +685,196 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
             )
         }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun AntennaTab(s: RadioState, vm: QmxViewModel) {
+    val sw by vm.sweep.collectAsStateWithLifecycle()
+    val licence by vm.licence.collectAsStateWithLifecycle()
+    val wire by vm.wireLength.collectAsStateWithLifecycle()
+    val bands = remember(licence) { vm.sweepBands() }
+    val current = s.activeFreq
+    var bandName by rememberSaveable(licence) {
+        mutableStateOf(bands.firstOrNull { current in it.lowHz..it.highHz }?.name ?: bands.firstOrNull()?.name ?: "")
+    }
+    val band = bands.firstOrNull { it.name == bandName }
+    var targetText by rememberSaveable(bandName) {
+        val t = band?.let { b -> if (current in b.lowHz..b.highHz) current else (b.lowHz + b.highHz) / 2 } ?: 0L
+        mutableStateOf(if (t > 0) "%.1f".format(t / 1000.0) else "")
+    }
+    val target = Cat.parseUserFreq(targetText)?.takeIf { band != null && it in band.lowHz..band.highHz }
+    var confirm by remember { mutableStateOf(false) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            "Sweeps the band with the QMX's SWR tune mode to find where your end-fed antenna is resonant, " +
+                "and tells you whether the wire is too long or too short.",
+            fontSize = 13.sp, color = Color.Gray
+        )
+        Section("Band (${licence.label})") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                bands.forEach { b ->
+                    FilterChip(
+                        selected = b.name == bandName, enabled = !sw.running,
+                        onClick = { bandName = b.name }, label = { Text(b.name) }
+                    )
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                targetText, { targetText = it }, modifier = Modifier.weight(1f),
+                label = { Text("Target") }, suffix = { Text("kHz") }, singleLine = true,
+                enabled = !sw.running, isError = targetText.isNotBlank() && target == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+            )
+            OutlinedTextField(
+                wire, vm::setWireLength, modifier = Modifier.weight(1f),
+                label = { Text("Wire length") }, suffix = { Text("m") }, singleLine = true,
+                enabled = !sw.running, placeholder = { Text("optional") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+            )
+        }
+        if (sw.running) {
+            Button(
+                onClick = vm::stopSweep, modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = TxRed, contentColor = Color.White)
+            ) { Text("Stop sweep (${sw.points.size}/${sw.total})") }
+            LinearProgressIndicator(
+                progress = { if (sw.total > 0) sw.points.size / sw.total.toFloat() else 0f },
+                modifier = Modifier.fillMaxWidth(), drawStopIndicator = {}
+            )
+        } else {
+            Button(
+                onClick = { confirm = true }, modifier = Modifier.fillMaxWidth(),
+                enabled = s.connected && band != null && target != null && !s.ptt
+            ) { Text("Start sweep") }
+        }
+
+        sw.message?.let { Text(it, color = Amber, fontSize = 13.sp) }
+        if (sw.points.isNotEmpty() && sw.band != null) SwrChart(sw)
+        if (!sw.running) sw.verdict?.let { VerdictCard(it, sw.targetHz) }
+
+        Text(
+            "Tips: for a multiband EFHW, trim on the lowest band first; the higher bands follow. " +
+                "Cut a little less than suggested and sweep again. Readings change with the antenna's height " +
+                "and surroundings, so measure it where you will use it.",
+            fontSize = 12.sp, color = Color.Gray
+        )
+        Spacer(Modifier.height(24.dp))
+    }
+
+    if (confirm && band != null && target != null) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Transmit to sweep ${band.name}?") },
+        text = {
+            Text(
+                "The QMX will key SWR tune mode briefly at 21 frequencies between " +
+                    "${Cat.formatFreq(band.lowHz + 2_000)} and ${Cat.formatFreq(band.highHz - 2_000)} " +
+                    "(about 20 seconds). Only use this with your antenna connected and the frequencies clear."
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { confirm = false; vm.startSweep(band, target) }) { Text("Transmit and sweep") }
+        },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun SwrChart(sw: SweepState) {
+    val band = sw.band ?: return
+    val maxSwr = 5.0
+    val res = sw.verdict?.resonanceHz
+    Column {
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(180.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF0C0E10))
+        ) {
+            val padL = 8.dp.toPx(); val padR = 8.dp.toPx(); val padT = 8.dp.toPx(); val padB = 8.dp.toPx()
+            val w = size.width - padL - padR; val h = size.height - padT - padB
+            fun x(hz: Long) = padL + w * ((hz - band.lowHz).toFloat() / (band.highHz - band.lowHz))
+            fun y(swr: Double) = padT + h * (1f - ((swr.coerceIn(1.0, maxSwr) - 1.0) / (maxSwr - 1.0)).toFloat())
+            listOf(1.5, 2.0, 3.0).forEach { g ->
+                drawLine(Color(0xFF2A2F35), Offset(padL, y(g)), Offset(padL + w, y(g)), 1.dp.toPx())
+            }
+            if (sw.targetHz > 0) drawLine(Amber, Offset(x(sw.targetHz), padT), Offset(x(sw.targetHz), padT + h), 2.dp.toPx())
+            res?.let { drawLine(Color(0xFF80CBC4), Offset(x(it), padT), Offset(x(it), padT + h), 1.dp.toPx()) }
+            val pts = sw.points.filter { it.swr != null }
+            for (i in 1 until pts.size) {
+                drawLine(
+                    Color(0xFF66BB6A),
+                    Offset(x(pts[i - 1].hz), y(pts[i - 1].swr!!)), Offset(x(pts[i].hz), y(pts[i].swr!!)),
+                    2.5.dp.toPx(), StrokeCap.Round
+                )
+            }
+            pts.forEach { drawCircle(Color(0xFF66BB6A), 3.dp.toPx(), Offset(x(it.hz), y(it.swr!!))) }
+            sw.points.filter { it.swr == null }.forEach {
+                drawCircle(TxRed, 3.dp.toPx(), Offset(x(it.hz), padT + 3.dp.toPx()))
+            }
+        }
+        Row(Modifier.fillMaxWidth()) {
+            Text(Cat.formatFreq(band.lowHz), fontSize = 11.sp, color = Color.Gray, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.weight(1f))
+            Text("SWR 1 to 5 · lines at 1.5, 2, 3", fontSize = 11.sp, color = Color.Gray)
+            Spacer(Modifier.weight(1f))
+            Text(Cat.formatFreq(band.highHz), fontSize = 11.sp, color = Color.Gray, fontFamily = FontFamily.Monospace)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("━ target", color = Amber, fontSize = 11.sp)
+            if (res != null) Text("━ resonance", color = Color(0xFF80CBC4), fontSize = 11.sp)
+            if (sw.points.any { it.swr == null }) Text("● no reading", color = TxRed, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun VerdictCard(v: Antenna.Verdict, targetHz: Long) {
+    val res = v.resonanceHz?.let { Cat.formatFreq(it) } ?: "--"
+    val swr = v.minSwr?.let { "%.2f".format(it) } ?: "--"
+    val cm = v.cutMetres?.let { Math.round(kotlin.math.abs(it) * 100) }
+    val (title, color, detail) = when (v.kind) {
+        Antenna.Kind.OK -> Triple("On target", Color(0xFF66BB6A),
+            "Resonance at $res (SWR $swr), within 0.5 % of ${Cat.formatFreq(targetHz)}. Leave it as it is.")
+        Antenna.Kind.TOO_LONG -> Triple("Too long: shorten it", Amber,
+            "Resonance at $res (SWR $swr) is below the target ${Cat.formatFreq(targetHz)}. " +
+                (cm?.let { "Cut about $it cm off the end." } ?: "Enter the wire length for a cut estimate."))
+        Antenna.Kind.TOO_SHORT -> Triple("Too short: lengthen it", Amber,
+            "Resonance at $res (SWR $swr) is above the target ${Cat.formatFreq(targetHz)}. " +
+                (cm?.let { "Add about $it cm of wire." } ?: "Enter the wire length for an estimate."))
+        Antenna.Kind.BELOW_BAND -> Triple("Much too long", TxRed,
+            "The SWR keeps falling towards the bottom of the band, so the resonance is below it. " +
+                "Shorten the wire by a few percent and sweep again.")
+        Antenna.Kind.ABOVE_BAND -> Triple("Much too short", TxRed,
+            "The SWR keeps falling towards the top of the band, so the resonance is above it. " +
+                "Add a few percent of wire and sweep again.")
+        Antenna.Kind.NO_RESONANCE -> Triple("No clear resonance", TxRed,
+            "The lowest SWR is $swr at $res. That is too high to trim by length: check the matching " +
+                "transformer, the counterpoise/coax and the connections first.")
+        Antenna.Kind.NO_DATA -> Triple("Not enough readings", TxRed,
+            "The sweep did not get enough SWR readings to judge the antenna.")
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(color.copy(alpha = 0.12f))
+            .border(1.dp, color, RoundedCornerShape(10.dp))
+            .padding(14.dp)
+    ) {
+        Text(title, color = color, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(detail, fontSize = 14.sp, lineHeight = 19.sp)
     }
 }
 

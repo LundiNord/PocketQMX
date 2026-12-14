@@ -65,6 +65,16 @@ data class RadioState(
 
 data class LogLine(val out: Boolean, val text: String)
 
+data class SweepState(
+    val running: Boolean = false,
+    val band: BandPlan.Range? = null,
+    val targetHz: Long = 0,
+    val total: Int = 0,
+    val points: List<Antenna.Point> = emptyList(),
+    val message: String? = null,
+    val verdict: Antenna.Verdict? = null,
+)
+
 class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     private val usb = app.getSystemService(UsbManager::class.java)
@@ -224,6 +234,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect(reason: String = "Disconnected") {
+        sweepJob?.cancel()
         val p = port
         pollJob?.cancel()
         pollJob = null
@@ -336,7 +347,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive && port != null) {
                 val s = _state.value
                 val quiet = System.currentTimeMillis() - lastUserCmd < 400
-                if (!quiet) {
+                if (!quiet && !sweeping) {
                     val q = StringBuilder("IF;SM;")
                     if (tick % 2 == 0) q.append("FA;FB;")
                     if (s.tx || s.tuning) q.append("PC;SW;")
@@ -426,7 +437,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Hold-to-talk. Release always sends RX. */
     fun ptt(on: Boolean) {
-        if (!_state.value.connected) return
+        if (!_state.value.connected || sweeping) return
         _state.update { it.copy(ptt = on) }
         val mic = audioOn.value && phoneMicTx.value
         if (on) {
@@ -442,7 +453,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     /** Hold-to-tune: SWR tune mode (MD8). Release exits and restores the previous mode. */
     fun tune(on: Boolean) {
         val s = _state.value
-        if (!s.connected) return
+        if (!s.connected || sweeping) return
         if (on) {
             modeBeforeTune = s.mode
             _state.update { it.copy(tuning = true, powerW = null, swr = null) }
@@ -528,6 +539,104 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun setPhoneMicTx(v: Boolean) { phoneMicTx.value = v; prefs.edit().putBoolean("phonemic", v).apply() }
 
     fun setLicence(c: BandPlan.LicenceClass) { licence.value = c; prefs.edit().putString("licence", c.name).apply() }
+
+    // ---------------------------------------------------------------- antenna sweep
+
+    private val _sweep = MutableStateFlow(SweepState())
+    val sweep: StateFlow<SweepState> = _sweep.asStateFlow()
+    val wireLength = MutableStateFlow(prefs.getString("wirelen", "") ?: "")
+    @Volatile var sweeping = false
+        private set
+    private var sweepJob: Job? = null
+
+    fun setWireLength(v: String) { wireLength.value = v; prefs.edit().putString("wirelen", v).apply() }
+
+    /** Bands the QMX can transmit on that the chosen licence class may use. */
+    fun sweepBands(): List<BandPlan.Range> =
+        BandPlan.germany.filter { licence.value in it.classes && it.lowHz >= 1_800_000 }
+
+    /**
+     * SWR sweep across [band]: at each step set the frequency, key SWR tune mode (MD8)
+     * briefly, read SW, unkey. Stays inside the legal band with a 2 kHz margin.
+     */
+    fun startSweep(band: BandPlan.Range, targetHz: Long, steps: Int = 21) {
+        val s0 = _state.value
+        if (sweepJob?.isActive == true || !s0.connected || s0.ptt || s0.tuning) return
+        if (s0.split) {
+            _sweep.value = SweepState(band = band, message = "Turn off split first: tune transmits on VFO B in split.")
+            return
+        }
+        val freqs = Antenna.sweepPoints(band.lowHz + 2_000, band.highHz - 2_000, steps)
+        val vfoB = s0.vfoB
+        val savedFreq = s0.activeFreq
+        val savedMode = s0.mode
+        sweepJob = viewModelScope.launch(Dispatchers.IO) {
+            sweeping = true
+            _sweep.value = SweepState(running = true, band = band, targetHz = targetHz, total = freqs.size)
+            _state.update { it.copy(tuning = true, powerW = null, swr = null) }
+            val points = mutableListOf<Antenna.Point>()
+            var message: String? = null
+            try {
+                send("SR;")
+                delay(150)
+                if (_state.value.swrLocked) {
+                    message = "SWR protection is active. Reset it in Tools first."
+                    return@launch
+                }
+                for (f in freqs) {
+                    lastUserTune = System.currentTimeMillis()
+                    send(Cat.freqCmd(vfoB, f))
+                    delay(120)
+                    _state.update { it.copy(swr = null, powerW = null, opFreq = f) }
+                    send("MD8;")
+                    delay(350)
+                    val reads = mutableListOf<Double>()
+                    repeat(3) {
+                        send("SW;PC;")
+                        delay(110)
+                        _state.value.swr?.let(reads::add)
+                    }
+                    send("MD0;SR;")
+                    delay(120)
+                    val swr = reads.sorted().getOrNull(reads.size / 2)
+                    points += Antenna.Point(f, swr)
+                    _sweep.update { it.copy(points = points.toList()) }
+                    if (_state.value.swrLocked) {
+                        message = "SWR protection tripped at ${Cat.formatFreq(f)}. Stopped. " +
+                            "SWR there is very high; check the antenna and reset the lock in Tools."
+                        break
+                    }
+                    delay(100)
+                }
+                if (points.none { it.swr != null }) {
+                    message = "The QMX did not report SWR in tune mode, so the antenna can't be measured this way."
+                }
+            } finally {
+                // Always unkey and restore, also when cancelled.
+                send("MD0;" + (if (savedMode in listOf(1, 2, 3, 5, 6, 7, 9)) "MD$savedMode;" else "") + "RX;" +
+                    (if (savedFreq > 0) Cat.freqCmd(vfoB, savedFreq) else "") + "IF;")
+                lastUserTune = System.currentTimeMillis()
+                _state.update { it.copy(tuning = false, opFreq = savedFreq) }
+                sweeping = false
+                val len = wireLength.value.replace(",", ".").toDoubleOrNull()?.takeIf { it > 0 }
+                _sweep.update {
+                    it.copy(
+                        running = false,
+                        message = message ?: it.message,
+                        verdict = if (points.size >= 3) Antenna.analyze(points, targetHz, len) else null,
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopSweep() {
+        if (sweepJob?.isActive == true) {
+            send("MD0;RX;")
+            _sweep.update { it.copy(message = "Stopped.") }
+            sweepJob?.cancel()
+        }
+    }
 
     private fun setStatus(s: String) = _state.update { it.copy(status = s) }
 
