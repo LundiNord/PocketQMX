@@ -56,9 +56,11 @@ class AudioBridge(context: Context) {
     @Volatile var rxGain: Float = 1f
     @Volatile var micGain: Float = 1f
 
-    @Volatile private var wantRun = false
+    /** One per audio thread: stop() flips [on] and moves on; the old thread winds itself down. */
+    private class Run { @Volatile var on = true }
+
     @Volatile private var wantTx = false
-    private var thread: Thread? = null
+    @Volatile private var run: Run? = null
 
     /** Bumped whenever a USB audio device goes away, so the audio thread drops its streams at once. */
     @Volatile private var usbRemovals = 0
@@ -151,17 +153,17 @@ class AudioBridge(context: Context) {
     private val txFocus = focusRequest(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
 
     fun start() {
-        if (thread?.isAlive == true) return
+        if (run?.on == true) return
         am.requestAudioFocus(rxFocus)
-        wantRun = true
-        thread = Thread(::loop, "qmx-audio").apply { priority = Thread.MAX_PRIORITY; start() }
+        val r = Run().also { run = it }
+        Thread({ loop(r) }, "qmx-audio").apply { priority = Thread.MAX_PRIORITY; start() }
     }
 
+    /** Never blocks (called from the main thread); the audio thread releases its streams on its own. */
     fun stop() {
-        wantRun = false
+        run?.on = false
+        run = null
         wantTx = false
-        thread?.join(1000)
-        thread = null
         am.abandonAudioFocusRequest(txFocus)
         am.abandonAudioFocusRequest(rxFocus)
         _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
@@ -169,7 +171,7 @@ class AudioBridge(context: Context) {
 
     /** Switch between listening to the radio and feeding the mic to the radio. */
     fun setTransmit(on: Boolean) {
-        if (on && wantRun) am.requestAudioFocus(txFocus) else am.abandonAudioFocusRequest(txFocus)
+        if (on && run?.on == true) am.requestAudioFocus(txFocus) else am.abandonAudioFocusRequest(txFocus)
         wantTx = on
     }
 
@@ -214,7 +216,7 @@ class AudioBridge(context: Context) {
      * speaker. Played back, that is a mic -> speaker feedback loop (howling). So streams are
      * only used while they are actually routed to a USB device, and are dropped otherwise.
      */
-    private fun loop() {
+    private fun loop(r: Run) {
         var speaker: AudioTrack? = null
         var toRadio: AudioTrack? = null
         var rec: AudioRecord? = null
@@ -238,73 +240,97 @@ class AudioBridge(context: Context) {
         // routedDevice is null until the stream is actually running; only a non-USB route is bad.
         fun routedAway(d: AudioDeviceInfo?) = d != null && !isUsb(d)
 
+        // Drop every stream so the next iteration starts from scratch.
+        fun resetStreams() {
+            closeRec(); closeToRadio()
+            runCatching { speaker?.stop() }; speaker?.release(); speaker = null
+        }
+
         try {
             _state.update { it.copy(running = true, error = null) }
-            while (wantRun) {
-                if (usbRemovals != seenRemovals) {
-                    seenRemovals = usbRemovals
-                    radioLost()
-                }
-                val tx = wantTx
-                // (Re)open the capture side when switching RX <-> TX or after the radio came back.
-                if (rec == null || recIsMic != tx) {
-                    closeRec()
-                    val src = if (tx) device(micId, true) else radioIn()
-                    if (!tx && src == null) {
-                        _state.update { it.copy(error = "QMX sound card not found", radioFound = false) }
-                        Thread.sleep(500); continue
+            while (r.on) {
+                // One failure (device busy right after a replug, AudioTrack/AudioRecord init error)
+                // must not end the bridge while the UI still says "on": reset and retry.
+                try {
+                    if (usbRemovals != seenRemovals) {
+                        seenRemovals = usbRemovals
+                        radioLost()
                     }
-                    rec = record(src)
-                    recIsMic = tx
-                    _state.update { it.copy(transmitting = tx, error = null) }
-                }
-                if (tx && toRadio == null) {
-                    val out = radioOut()
-                    if (out == null) {
-                        _state.update { it.copy(error = "QMX sound card not found") }
-                        Thread.sleep(200); continue
+                    val tx = wantTx
+                    // (Re)open the capture side when switching RX <-> TX or after the radio came back.
+                    if (rec == null || recIsMic != tx) {
+                        closeRec()
+                        // Never open a stream without a concrete device: Android would fall back to the
+                        // default route, which prefers an attached USB device (mic -> radio feedback loop).
+                        val src = if (tx) device(micId, true) else radioIn()
+                        if (src == null) {
+                            _state.update {
+                                if (tx) it.copy(error = "No microphone selected")
+                                else it.copy(error = "QMX sound card not found", radioFound = false)
+                            }
+                            Thread.sleep(500); continue
+                        }
+                        rec = record(src)
+                        recIsMic = tx
+                        _state.update { it.copy(transmitting = tx, error = null) }
                     }
-                    toRadio = track(out, AudioAttributes.USAGE_MEDIA)
-                }
-                // Don't keep a stream pinned to the QMX between overs: other media could follow
-                // that route to the radio and be transmitted on the next PTT.
-                if (!tx && toRadio != null) closeToRadio()
-                if (!tx && (speaker == null || speakerId != outputId)) {
-                    speaker?.run { stop(); release() }
-                    speakerId = outputId
-                    speaker = track(device(speakerId, false), AudioAttributes.USAGE_MEDIA)
-                }
-
-                val n = rec!!.read(buf, 0, buf.size)
-                if (n <= 0) {
-                    // Read error: the device most likely went away.
-                    if (!tx) radioLost() else closeRec()
-                    Thread.sleep(100); continue
-                }
-
-                // Every 50 ms, make sure the streams still go where we think they go.
-                if (frames++ % 5 == 0) {
-                    if (!tx && routedAway(rec!!.routedDevice)) { radioLost(); Thread.sleep(300); continue }
-                    if (tx && routedAway(toRadio?.routedDevice)) { radioLost(); Thread.sleep(300); continue }
-                }
-
-                val gain = if (tx) micGain else rxGain
-                var peak = 0
-                for (i in 0 until n) {
-                    val v = (buf[i] * gain).roundToInt().coerceIn(-32768, 32767)
-                    buf[i] = v.toShort()
-                    peak = max(peak, abs(v))
-                }
-                val level = peak / 32768f
-                if (tx) {
-                    toRadio?.write(buf, 0, n)
-                    _state.update { it.copy(micLevel = level, rxLevel = 0f) }
-                } else {
-                    speaker?.let { sp ->
-                        if (sp.playState != AudioTrack.PLAYSTATE_PLAYING) sp.play()
-                        sp.write(buf, 0, n)
+                    if (tx && toRadio == null) {
+                        val out = radioOut()
+                        if (out == null) {
+                            _state.update { it.copy(error = "QMX sound card not found") }
+                            Thread.sleep(200); continue
+                        }
+                        toRadio = track(out, AudioAttributes.USAGE_MEDIA)
                     }
-                    _state.update { it.copy(rxLevel = level, micLevel = 0f) }
+                    // Don't keep a stream pinned to the QMX between overs: other media could follow
+                    // that route to the radio and be transmitted on the next PTT.
+                    if (!tx && toRadio != null) closeToRadio()
+                    if (!tx && (speaker == null || speakerId != outputId)) {
+                        val outDev = device(outputId, false)
+                        if (outDev == null) {
+                            _state.update { it.copy(error = "No audio output selected") }
+                            Thread.sleep(500); continue
+                        }
+                        speaker?.run { stop(); release() }
+                        speakerId = outputId
+                        speaker = track(outDev, AudioAttributes.USAGE_MEDIA)
+                    }
+
+                    val n = rec!!.read(buf, 0, buf.size)
+                    if (n <= 0) {
+                        // Read error: the device most likely went away.
+                        if (!tx) radioLost() else closeRec()
+                        Thread.sleep(100); continue
+                    }
+
+                    // Every 50 ms, make sure the streams still go where we think they go.
+                    if (frames++ % 5 == 0) {
+                        if (!tx && routedAway(rec!!.routedDevice)) { radioLost(); Thread.sleep(300); continue }
+                        if (tx && routedAway(toRadio?.routedDevice)) { radioLost(); Thread.sleep(300); continue }
+                    }
+
+                    val gain = if (tx) micGain else rxGain
+                    var peak = 0
+                    for (i in 0 until n) {
+                        val v = (buf[i] * gain).roundToInt().coerceIn(-32768, 32767)
+                        buf[i] = v.toShort()
+                        peak = max(peak, abs(v))
+                    }
+                    val level = peak / 32768f
+                    if (tx) {
+                        toRadio?.write(buf, 0, n)
+                        _state.update { it.copy(micLevel = level, rxLevel = 0f) }
+                    } else {
+                        speaker?.let { sp ->
+                            if (sp.playState != AudioTrack.PLAYSTATE_PLAYING) sp.play()
+                            sp.write(buf, 0, n)
+                        }
+                        _state.update { it.copy(rxLevel = level, micLevel = 0f) }
+                    }
+                } catch (e: Exception) {
+                    resetStreams()
+                    _state.update { it.copy(error = "Audio error: ${e.message ?: e}. Retrying…", rxLevel = 0f, micLevel = 0f) }
+                    Thread.sleep(500)
                 }
             }
         } catch (e: Exception) {
@@ -313,7 +339,10 @@ class AudioBridge(context: Context) {
             closeRec()
             runCatching { speaker?.stop() }; speaker?.release()
             closeToRadio()
-            _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
+            // A newer thread may already have started: do not overwrite its state.
+            if (run == null || run === r) {
+                _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
+            }
         }
     }
 

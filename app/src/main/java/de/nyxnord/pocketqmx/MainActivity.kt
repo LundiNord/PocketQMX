@@ -9,7 +9,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -43,6 +42,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -69,7 +69,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (savedInstanceState == null) {
             vm.handleIntent(intent)
             if (intent?.action != "android.hardware.usb.action.USB_DEVICE_ATTACHED") vm.connect()
@@ -109,6 +108,12 @@ class MainActivity : ComponentActivity() {
 fun App(vm: QmxViewModel) {
     val s by vm.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val keepOn by vm.keepScreenOn.collectAsStateWithLifecycle()
+    val view = LocalView.current
+    DisposableEffect(keepOn) {
+        view.keepScreenOn = keepOn
+        onDispose { view.keepScreenOn = false }
+    }
 
     Column(
         Modifier
@@ -120,6 +125,7 @@ fun App(vm: QmxViewModel) {
         Display(s, vm)
         BandNotice(s, vm)
         SidebandHint(s, vm)
+        FirmwareNotice(s)
         TxBar(s, vm)
         // Five tabs don't fit on narrow phones without wrapping; scroll instead.
         ScrollableTabRow(selectedTabIndex = tab, containerColor = Color.Transparent, edgePadding = 0.dp) {
@@ -330,6 +336,18 @@ private fun BandNotice(s: RadioState, vm: QmxViewModel) {
     }
 }
 
+/** Warns when the radio's firmware predates the CAT commands this app relies on. */
+@Composable
+private fun FirmwareNotice(s: RadioState) {
+    if (!s.connected || !s.firmwareTooOld) return
+    Text(
+        "QMX firmware ${s.firmwareVersion} is older than ${Cat.MIN_FIRMWARE}, which this app is written for. " +
+            "Mode changes, band ▲/▼, power off and the antenna sweep may not work.",
+        color = Amber, fontSize = 13.sp, lineHeight = 17.sp,
+        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)
+    )
+}
+
 @Composable
 private fun Badge(text: String, color: Color, filled: Boolean = false) {
     Text(
@@ -459,7 +477,7 @@ private fun RadioTab(s: RadioState, vm: QmxViewModel) {
         Section("Band") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Cat.bands.forEach { b ->
-                    val on = s.activeFreq in (b.cwHz - 300_000)..(b.digiHz + 400_000)
+                    val on = Cat.bandOf(s.activeFreq)?.name == b.name
                     FilterChip(selected = on, enabled = s.connected, onClick = { vm.setBand(b) }, label = { Text("${b.name}m") })
                 }
                 AssistChip(enabled = s.connected, onClick = { vm.bandDown() }, label = { Text("Band ▼") })
@@ -531,6 +549,10 @@ private fun ToolsSection(s: RadioState, vm: QmxViewModel) {
                 FilterChip(selected = licence == c, onClick = { vm.setLicence(c) }, label = { Text(c.label) })
             }
         }
+        val keepOn by vm.keepScreenOn.collectAsStateWithLifecycle()
+        SettingSwitch("Keep screen on", "Stops the display from turning off while the app is in front", keepOn) {
+            vm.setBool("keepon", vm.keepScreenOn, it)
+        }
         SettingSwitch("Mirror QMX LCD", "Show the radio's own 16×2 display", lcd) { vm.setBool("lcd", vm.showLcd, it) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(enabled = s.connected, onClick = vm::syncClock) { Text("Set QMX clock (UTC)") }
@@ -555,6 +577,7 @@ private fun CwTab(s: RadioState, vm: QmxViewModel) {
     val mems by vm.memories.collectAsStateWithLifecycle()
     val compat by vm.ts480KyCompat.collectAsStateWithLifecycle()
     val decoder by vm.cwDecoder.collectAsStateWithLifecycle()
+    val notice by vm.cwNotice.collectAsStateWithLifecycle()
     var text by rememberSaveable { mutableStateOf("") }
     var editMem by remember { mutableIntStateOf(-1) }
     Column(
@@ -568,6 +591,7 @@ private fun CwTab(s: RadioState, vm: QmxViewModel) {
             Text("The radio is not in CW mode.", color = Amber, fontSize = 13.sp)
             Button(onClick = { vm.setMode(Cat.Mode.CW) }) { Text("Switch to CW") }
         }
+        notice?.let { Text(it, color = TxRed, fontSize = 13.sp) }
         Section("Keyer speed  ${s.wpm?.let { "$it WPM" } ?: "--"}") {
             SendOnRelease(s.wpm ?: 20, 5..45, s.connected) { vm.setWpm(it) }
         }
@@ -577,7 +601,9 @@ private fun CwTab(s: RadioState, vm: QmxViewModel) {
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("Type a message to key") },
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { vm.sendCw(text); text = "" }),
+                keyboardActions = KeyboardActions(onSend = {
+                    if (s.connected && text.isNotBlank()) { vm.sendCw(text); text = "" }
+                }),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                 Button(enabled = s.connected && text.isNotBlank(), onClick = { vm.sendCw(text); text = "" }) { Text("Send") }
@@ -596,7 +622,6 @@ private fun CwTab(s: RadioState, vm: QmxViewModel) {
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF262B31))
                         .combinedClickable(
-                            enabled = true,
                             onClick = { if (s.connected) vm.sendCw(m) },
                             onLongClick = { editMem = i }
                         )
@@ -918,6 +943,9 @@ private fun VerdictCard(v: Antenna.Verdict, targetHz: Long) {
         Antenna.Kind.NO_RESONANCE -> Triple("No clear resonance", TxRed,
             "The lowest SWR is $swr at $res. That is too high to trim by length: check the matching " +
                 "transformer, the counterpoise/coax and the connections first.")
+        Antenna.Kind.FLAT -> Triple("No dip in the SWR", Amber,
+            "The SWR stays around $swr across the whole sweep, so there is no resonance to measure. " +
+                "That looks like a dummy load, a missing antenna, or a very broadband match.")
         Antenna.Kind.NO_DATA -> Triple("Not enough readings", TxRed,
             "The sweep did not get enough SWR readings to judge the antenna.")
     }
@@ -941,7 +969,8 @@ private fun ConsoleTab(vm: QmxViewModel) {
     val s by vm.state.collectAsStateWithLifecycle()
     var cmd by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
-    LaunchedEffect(log.size) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size - 1) }
+    // Key on the newest line's id: the log is capped, so its size stops changing at the cap.
+    LaunchedEffect(log.lastOrNull()?.id) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size - 1) }
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Text(
             "Send any CAT command, e.g. VN; FA; MD3; KS022; MMAUDIO|AGC SETTINGS|THRESHOLD S;",
@@ -957,7 +986,7 @@ private fun ConsoleTab(vm: QmxViewModel) {
                 .background(Color(0xFF0C0E10))
                 .padding(8.dp)
         ) {
-            items(log) { l ->
+            items(log, key = { it.id }) { l ->
                 Text(
                     (if (l.out) "> " else "< ") + l.text,
                     fontFamily = FontFamily.Monospace, fontSize = 13.sp,
@@ -1097,6 +1126,7 @@ private fun TuningKnob(enabled: Boolean, onSteps: (Int) -> Unit) {
 private fun FreqDialog(current: Long, onDismiss: () -> Unit, onSet: (Long) -> Unit) {
     var text by remember { mutableStateOf(if (current > 0) "%.3f".format(current / 1000.0) else "") }
     val parsed = Cat.parseUserFreq(text)
+    val valid = parsed?.takeIf { Cat.isTunable(it) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Frequency") },
@@ -1106,16 +1136,21 @@ private fun FreqDialog(current: Long, onDismiss: () -> Unit, onSet: (Long) -> Un
                     text, { text = it },
                     singleLine = true,
                     suffix = { Text("kHz") },
+                    isError = parsed != null && valid == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { parsed?.let(onSet) })
+                    keyboardActions = KeyboardActions(onDone = { valid?.let(onSet) })
                 )
                 Text(
-                    parsed?.let { Cat.formatFreq(it) + " Hz" } ?: "Enter kHz (7074) or MHz (7.074)",
+                    when {
+                        valid != null -> Cat.formatFreq(valid) + " Hz"
+                        parsed != null -> "Outside ${Cat.formatFreq(Cat.MIN_HZ)} to ${Cat.formatFreq(Cat.MAX_HZ)} Hz"
+                        else -> "Enter kHz (7074) or MHz (7.074)"
+                    },
                     fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(top = 6.dp)
                 )
             }
         },
-        confirmButton = { TextButton(enabled = parsed != null, onClick = { parsed?.let(onSet) }) { Text("Set") } },
+        confirmButton = { TextButton(enabled = valid != null, onClick = { valid?.let(onSet) }) { Text("Set") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }
