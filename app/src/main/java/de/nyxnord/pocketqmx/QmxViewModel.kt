@@ -496,17 +496,44 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun setWpm(w: Int) { _state.update { it.copy(wpm = w) }; user("KS${"%03d".format(w)};") }
 
     /** Hold-to-talk. Release always sends RX. */
+    /** PTT was pressed for phone-mic transmit, but the app may not record audio yet. */
+    val micPermissionMissing = MutableStateFlow(false)
+    /** The audio bridge was started only for this transmission (receive audio is off). */
+    private var micOnlyForTx = false
+
+    private fun hasMicPermission() = ContextCompat.checkSelfPermission(
+        getApplication(), android.Manifest.permission.RECORD_AUDIO
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /** Hold-to-talk. Release always sends RX. With the phone mic on, the mic is sent to the QMX over USB. */
     fun ptt(on: Boolean) {
         if (!_state.value.connected || sweeping) return
         _state.update { it.copy(ptt = on) }
-        val mic = audioOn.value && phoneMicTx.value
         if (on) {
-            if (mic) audio.setTransmit(true)
+            var mic = phoneMicTx.value
+            if (mic && !hasMicPermission()) {
+                micPermissionMissing.value = true
+                mic = false
+            }
+            if (mic) {
+                micPermissionMissing.value = false
+                // Works with receive audio off too: run the audio bridge just for this over.
+                if (!audioOn.value && !audio.state.value.running) {
+                    micOnlyForTx = true
+                    audio.refreshDevices()
+                    audio.start()
+                }
+                audio.setTransmit(true)
+            }
             // SS0 = take SSB transmit audio from USB (the phone).
             user(if (mic) "SS0;TX;" else "TX;")
         } else {
             user("RX;IF;")
             audio.setTransmit(false)
+            if (micOnlyForTx) {
+                micOnlyForTx = false
+                if (!audioOn.value) audio.stop()
+            }
         }
     }
 

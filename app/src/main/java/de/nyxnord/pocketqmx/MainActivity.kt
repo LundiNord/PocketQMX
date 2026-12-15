@@ -362,16 +362,37 @@ private fun Meter(label: String, fraction: Float, value: String, color: Color) {
 
 @Composable
 private fun TxBar(s: RadioState, vm: QmxViewModel) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        HoldButton("Hold to TUNE", active = s.tuning, enabled = s.connected && !s.ptt, color = Amber,
-            modifier = Modifier.weight(1f)) { vm.tune(it) }
-        HoldButton("Hold for PTT", active = s.ptt, enabled = s.connected && !s.tuning, color = TxRed,
-            modifier = Modifier.weight(1.4f)) { vm.ptt(it) }
+    val phoneMic by vm.phoneMicTx.collectAsStateWithLifecycle()
+    val noPermission by vm.micPermissionMissing.collectAsStateWithLifecycle()
+    val a by vm.audio.state.collectAsStateWithLifecycle()
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) vm.micPermissionMissing.value = false
+    }
+    Column(Modifier.padding(12.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            HoldButton("Hold to TUNE", active = s.tuning, enabled = s.connected && !s.ptt, color = Amber,
+                modifier = Modifier.weight(1f)) { vm.tune(it) }
+            HoldButton("Hold for PTT", active = s.ptt, enabled = s.connected && !s.tuning, color = TxRed,
+                modifier = Modifier.weight(1.4f)) { vm.ptt(it) }
+        }
+        if (s.ptt && phoneMic && a.transmitting) {
+            Spacer(Modifier.height(6.dp))
+            Meter("MIC", a.micLevel, "%.0f%%".format(a.micLevel * 100), if (a.micLevel > 0.95f) TxRed else Amber)
+        }
+        if (phoneMic && noPermission) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Microphone access is needed to transmit with the phone mic.",
+                    color = Amber, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { permission.launch(Manifest.permission.RECORD_AUDIO) }) { Text("Allow") }
+            }
+        }
     }
 }
 
