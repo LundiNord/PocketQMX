@@ -218,7 +218,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         ioManager = SerialInputOutputManager(p, object : SerialInputOutputManager.Listener {
             override fun onNewData(data: ByteArray) = onBytes(data)
             override fun onRunError(e: Exception) {
-                viewModelScope.launch { if (_state.value.connected) disconnect("Connection lost") }
+                viewModelScope.launch { if (_state.value.connected) disconnect("Connection lost", retry = true) }
             }
         }).also { it.start() }
 
@@ -226,6 +226,9 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             .ifBlank { "USB %04X:%04X".format(device.vendorId, device.productId) }
         _state.update { RadioState(connected = true, status = "Connected", deviceName = name) }
         addLog(false, "Connected to $name")
+        writeFailures = 0
+        // Only reset the reconnect budget once the link has stayed up for a while.
+        viewModelScope.launch { delay(10_000); if (port === p) reconnectAttempts = 0 }
         if (resumeAudioOnConnect && !audioOn.value) {
             resumeAudioOnConnect = false
             setAudio(true)
@@ -239,7 +242,13 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         startPolling()
     }
 
-    fun disconnect(reason: String = "Disconnected") {
+    private var reconnectAttempts = 0
+
+    /**
+     * Close the CAT connection. [retry]: the link failed while the radio may still be plugged in,
+     * so try to connect again (a few times) instead of leaving the app disconnected.
+     */
+    fun disconnect(reason: String = "Disconnected", retry: Boolean = false) {
         sweepJob?.cancel()
         val p = port
         pollJob?.cancel()
@@ -258,6 +267,18 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             resumeAudioOnConnect = true
             setAudio(false)
         }
+        if (retry && reconnectAttempts < 3) {
+            reconnectAttempts++
+            viewModelScope.launch {
+                delay(1500)
+                if (!_state.value.connected) {
+                    _state.update { it.copy(status = "$reason. Reconnecting…") }
+                    connect()
+                }
+            }
+        } else if (!retry) {
+            reconnectAttempts = 0
+        }
     }
 
     /** Called from the Activity when launched by USB_DEVICE_ATTACHED. */
@@ -269,14 +290,42 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- I/O
 
+    /** Writes queued but not yet done; polling skips a round while the radio is behind. */
+    private val pendingWrites = java.util.concurrent.atomic.AtomicInteger(0)
+    /** Consecutive failed writes. One slow moment (e.g. the QMX busy with USB audio) is not a lost link. */
+    @Volatile private var writeFailures = 0
+
     fun send(cmd: String) {
         val p = port ?: return
         if (cmd.isEmpty()) return
+        // Commands that end a transmission must get through: retry them.
+        val attempts = if ("RX;" in cmd || "MD0;" in cmd || "KD0;" in cmd) 4 else 1
+        pendingWrites.incrementAndGet()
         viewModelScope.launch(writer) {
             try {
-                p.write(cmd.toByteArray(Charsets.US_ASCII), 500)
-            } catch (e: Exception) {
-                viewModelScope.launch { if (_state.value.connected) disconnect("Write failed: ${e.message}") }
+                var error: Exception? = null
+                for (i in 0 until attempts) {
+                    if (port !== p) return@launch
+                    try {
+                        p.write(cmd.toByteArray(Charsets.US_ASCII), 1000)
+                        error = null
+                        break
+                    } catch (e: Exception) {
+                        error = e
+                    }
+                }
+                if (error == null) {
+                    writeFailures = 0
+                } else if (++writeFailures >= 3) {
+                    val msg = error.message
+                    viewModelScope.launch {
+                        if (_state.value.connected && port === p) disconnect("Lost contact with the QMX ($msg)", retry = true)
+                    }
+                } else {
+                    viewModelScope.launch { addLog(false, "Radio did not accept a command in time, continuing") }
+                }
+            } finally {
+                pendingWrites.decrementAndGet()
             }
         }
     }
@@ -365,7 +414,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                     if (showLcd.value && tick % 2 == 1) q.append("LC;")
                     if (cwDecoder.value && (s.mode == 3 || s.mode == 7)) q.append("TB;")
                     if (tick % 8 == 0) q.append("AG;RG;KS;SR;")
-                    send(q.toString())
+                    if (pendingWrites.get() <= 1) send(q.toString())
                 }
                 tick++
                 delay(250)
