@@ -14,15 +14,13 @@ android {
         applicationId = "de.nyxnord.pocketqmx"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the APK installs directly; use your own key for distribution.
-            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {

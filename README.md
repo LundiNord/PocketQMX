@@ -64,9 +64,9 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
 Requires JDK 17+ and the Android SDK (platform 36).
 
     ./gradlew assembleRelease
-    # -> app/build/outputs/apk/release/app-release.apk
+    # -> app/build/outputs/apk/release/app-release-unsigned.apk
 
-The release build is signed with the debug key so it installs directly. Use your own keystore if you distribute it.
+The release APK is unsigned; sign it with `apksigner` from the Android build tools before installing it.
 
 ## Code
 - `Cat.kt`: CAT protocol helpers (IF parsing, command builders). Unit tested in `app/src/test`.
