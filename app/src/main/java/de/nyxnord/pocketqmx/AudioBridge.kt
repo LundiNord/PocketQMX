@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -63,7 +64,12 @@ class AudioBridge(context: Context) {
     @Volatile private var usbRemovals = 0
 
     private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refreshDevices()
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
+            // Like the rest of Android: when headphones or a Bluetooth headset connect, play the
+            // radio there (and where music goes anyway, so the two don't fight over the route).
+            added.firstOrNull { it.isSink && it.type in PERSONAL_OUTPUTS }?.let { outputId = it.id }
+            refreshDevices()
+        }
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
             if (removed.any(::isUsb)) usbRemovals++
             refreshDevices()
@@ -130,8 +136,23 @@ class AudioBridge(context: Context) {
 
     // ------------------------------------------------------------ control
 
+    // Audio focus: while radio audio is on, other media (e.g. Bluetooth music) pauses, so the two
+    // don't fight over the media route. While transmitting, focus is exclusive so nothing else
+    // can play into the audio that goes to the radio.
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { }
+    private fun focusRequest(gain: Int) = AudioFocusRequest.Builder(gain)
+        .setAudioAttributes(
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+        )
+        .setOnAudioFocusChangeListener(focusListener)
+        .build()
+    private val rxFocus = focusRequest(AudioManager.AUDIOFOCUS_GAIN)
+    private val txFocus = focusRequest(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+
     fun start() {
         if (thread?.isAlive == true) return
+        am.requestAudioFocus(rxFocus)
         wantRun = true
         thread = Thread(::loop, "qmx-audio").apply { priority = Thread.MAX_PRIORITY; start() }
     }
@@ -141,11 +162,16 @@ class AudioBridge(context: Context) {
         wantTx = false
         thread?.join(1000)
         thread = null
+        am.abandonAudioFocusRequest(txFocus)
+        am.abandonAudioFocusRequest(rxFocus)
         _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
     }
 
     /** Switch between listening to the radio and feeding the mic to the radio. */
-    fun setTransmit(on: Boolean) { wantTx = on }
+    fun setTransmit(on: Boolean) {
+        if (on && wantRun) am.requestAudioFocus(txFocus) else am.abandonAudioFocusRequest(txFocus)
+        wantTx = on
+    }
 
     // ------------------------------------------------------------ audio thread
 
@@ -240,6 +266,9 @@ class AudioBridge(context: Context) {
                     }
                     toRadio = track(out, AudioAttributes.USAGE_MEDIA)
                 }
+                // Don't keep a stream pinned to the QMX between overs: other media could follow
+                // that route to the radio and be transmitted on the next PTT.
+                if (!tx && toRadio != null) closeToRadio()
                 if (!tx && (speaker == null || speakerId != outputId)) {
                     speaker?.run { stop(); release() }
                     speakerId = outputId
@@ -289,6 +318,11 @@ class AudioBridge(context: Context) {
     }
 
     companion object {
+        private val PERSONAL_OUTPUTS = setOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+        )
         const val RATE = 48_000
         const val FRAME = 480 // 10 ms
     }
