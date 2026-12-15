@@ -55,9 +55,11 @@ class AudioBridge(context: Context) {
     @Volatile var rxGain: Float = 1f
     @Volatile var micGain: Float = 1f
 
-    @Volatile private var wantRun = false
+    /** One per audio thread: stop() flips [on] and moves on; the old thread winds itself down. */
+    private class Run { @Volatile var on = true }
+
     @Volatile private var wantTx = false
-    private var thread: Thread? = null
+    @Volatile private var run: Run? = null
 
     /** Bumped whenever a USB audio device goes away, so the audio thread drops its streams at once. */
     @Volatile private var usbRemovals = 0
@@ -131,16 +133,16 @@ class AudioBridge(context: Context) {
     // ------------------------------------------------------------ control
 
     fun start() {
-        if (thread?.isAlive == true) return
-        wantRun = true
-        thread = Thread(::loop, "qmx-audio").apply { priority = Thread.MAX_PRIORITY; start() }
+        if (run?.on == true) return
+        val r = Run().also { run = it }
+        Thread({ loop(r) }, "qmx-audio").apply { priority = Thread.MAX_PRIORITY; start() }
     }
 
+    /** Never blocks (called from the main thread); the audio thread releases its streams on its own. */
     fun stop() {
-        wantRun = false
+        run?.on = false
+        run = null
         wantTx = false
-        thread?.join(1000)
-        thread = null
         _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
     }
 
@@ -188,7 +190,7 @@ class AudioBridge(context: Context) {
      * speaker. Played back, that is a mic -> speaker feedback loop (howling). So streams are
      * only used while they are actually routed to a USB device, and are dropped otherwise.
      */
-    private fun loop() {
+    private fun loop(r: Run) {
         var speaker: AudioTrack? = null
         var toRadio: AudioTrack? = null
         var rec: AudioRecord? = null
@@ -220,7 +222,7 @@ class AudioBridge(context: Context) {
 
         try {
             _state.update { it.copy(running = true, error = null) }
-            while (wantRun) {
+            while (r.on) {
                 // One failure (device busy right after a replug, AudioTrack/AudioRecord init error)
                 // must not end the bridge while the UI still says "on": reset and retry.
                 try {
@@ -232,9 +234,14 @@ class AudioBridge(context: Context) {
                     // (Re)open the capture side when switching RX <-> TX or after the radio came back.
                     if (rec == null || recIsMic != tx) {
                         closeRec()
+                        // Never open a stream without a concrete device: Android would fall back to the
+                        // default route, which prefers an attached USB device (mic -> radio feedback loop).
                         val src = if (tx) device(micId, true) else radioIn()
-                        if (!tx && src == null) {
-                            _state.update { it.copy(error = "QMX sound card not found", radioFound = false) }
+                        if (src == null) {
+                            _state.update {
+                                if (tx) it.copy(error = "No microphone selected")
+                                else it.copy(error = "QMX sound card not found", radioFound = false)
+                            }
                             Thread.sleep(500); continue
                         }
                         rec = record(src)
@@ -250,9 +257,14 @@ class AudioBridge(context: Context) {
                         toRadio = track(out, AudioAttributes.USAGE_MEDIA)
                     }
                     if (!tx && (speaker == null || speakerId != outputId)) {
+                        val outDev = device(outputId, false)
+                        if (outDev == null) {
+                            _state.update { it.copy(error = "No audio output selected") }
+                            Thread.sleep(500); continue
+                        }
                         speaker?.run { stop(); release() }
                         speakerId = outputId
-                        speaker = track(device(speakerId, false), AudioAttributes.USAGE_MEDIA)
+                        speaker = track(outDev, AudioAttributes.USAGE_MEDIA)
                     }
 
                     val n = rec!!.read(buf, 0, buf.size)
@@ -298,7 +310,10 @@ class AudioBridge(context: Context) {
             closeRec()
             runCatching { speaker?.stop() }; speaker?.release()
             closeToRadio()
-            _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
+            // A newer thread may already have started: do not overwrite its state.
+            if (run == null || run === r) {
+                _state.update { it.copy(running = false, transmitting = false, rxLevel = 0f, micLevel = 0f) }
+            }
         }
     }
 

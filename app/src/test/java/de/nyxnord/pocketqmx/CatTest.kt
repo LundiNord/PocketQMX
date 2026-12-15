@@ -94,4 +94,108 @@ class CatTest {
         assertEquals("", Cat.ssRestoreCmd(null, true))      // unknown: leave alone
         assertEquals("", Cat.ssRestoreCmd(2, false))        // never overridden
     }
+
+    // ---- band lookup / modes
+    @Test fun bandOfUsesTheLegalRanges() {
+        assertEquals("40", Cat.bandOf(7_074_000)?.name)
+        assertEquals("10", Cat.bandOf(29_500_000)?.name)   // upper 10 m used to be missed
+        assertEquals("6", Cat.bandOf(51_000_000)?.name)    // upper 6 m used to be missed
+        assertEquals("60", Cat.bandOf(5_357_000)?.name)
+        assertNull(Cat.bandOf(7_250_000))                  // outside the German 40 m band
+        assertNull(Cat.bandOf(0))
+    }
+    @Test fun fskReverseIsAKnownMode() {
+        assertEquals(Cat.Mode.DIGIR, Cat.Mode.of(9))
+        assertTrue(Cat.isDigitalMode(9)); assertTrue(Cat.isDigitalMode(6)); assertFalse(Cat.isDigitalMode(3))
+        assertTrue(Cat.isRestorableMode(9))
+        assertFalse(Cat.isRestorableMode(8))   // SWR tune mode is never a mode to go back to
+        assertFalse(Cat.isRestorableMode(0))
+    }
+
+    // ---- frequency input
+    @Test fun tunableRange() {
+        assertTrue(Cat.isTunable(100_000)); assertTrue(Cat.isTunable(60_000_000))
+        assertFalse(Cat.isTunable(99_999)); assertFalse(Cat.isTunable(60_000_001))
+    }
+    @Test fun userFreqBoundaries() {
+        assertEquals(99_900_000L, Cat.parseUserFreq("99.9"))      // below 100: MHz
+        assertEquals(100_000L, Cat.parseUserFreq("100"))          // 100 and up: kHz
+        assertEquals(99_999_000L, Cat.parseUserFreq("99999"))
+        assertEquals(100_000L, Cat.parseUserFreq("100000"))       // 100000 and up: Hz
+        assertEquals(7_074_000L, Cat.parseUserFreq("7,074"))
+        assertEquals(7_074_000L, Cat.parseUserFreq("7.074"))
+        assertNull(Cat.parseUserFreq("0")); assertNull(Cat.parseUserFreq("-5")); assertNull(Cat.parseUserFreq(""))
+    }
+    @Test fun userFreqAcceptsTheDisplayFormat() {
+        assertEquals(7_074_000L, Cat.parseUserFreq("7.074.000"))
+        assertEquals(14_074_000L, Cat.parseUserFreq(" 14.074.000 "))
+        assertEquals(135_700L, Cat.parseUserFreq("0.135.700"))
+    }
+
+    // ---- raw console / commands
+    @Test fun rawCommandPrefixIsUppercased() {
+        assertEquals("FA;", Cat.sanitizeRaw("fa;"))
+        assertEquals("FA;", Cat.sanitizeRaw("fa"))
+        // menu path and value keep their case
+        assertEquals("MMaudio|agc settings|threshold s=5;", Cat.sanitizeRaw("mmaudio|agc settings|threshold s=5"))
+        assertEquals("", Cat.sanitizeRaw(" \r\n"))
+    }
+    @Test fun ritAndKeyerCommands() {
+        assertEquals("RC;RT1;RU050;", Cat.ritCmd(50))
+        assertEquals("RC;RT1;RD050;", Cat.ritCmd(-50))
+        assertEquals("RC;", Cat.ritCmd(0))
+        assertEquals("RC;RT1;RU1234;", Cat.ritCmd(1234))
+        assertEquals("KS022;", Cat.keyerSpeedCmd(22))
+    }
+    @Test fun commandsStayAsciiInAnyLocale() {
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("hi-IN-u-nu-deva"))
+            assertEquals("KS022;", Cat.keyerSpeedCmd(22))
+            assertEquals("RC;RT1;RD005;", Cat.ritCmd(-5))
+            assertEquals("7.074.000", Cat.formatFreq(7_074_000))
+        } finally { java.util.Locale.setDefault(saved) }
+    }
+    @Test fun watchdogOff() {
+        assertEquals("QB0;", Cat.watchdogOffCmd(null, null))          // unknown original: just disable
+        assertEquals("QC60;QB1;", Cat.watchdogOffCmd(1, 60))          // put the radio's own values back
+        assertEquals("QB0;", Cat.watchdogOffCmd(0, null))
+        assertEquals("QB1;", Cat.watchdogOffCmd(1, null))
+    }
+    @Test fun placeholderCallsign() {
+        assertTrue(Cat.hasPlaceholderCall("CQ CQ DE N0CALL N0CALL K"))
+        assertTrue(Cat.hasPlaceholderCall("cq de n0call"))
+        assertFalse(Cat.hasPlaceholderCall("CQ CQ DE DL1ABC K"))
+    }
+
+    // ---- reply parsing
+    @Test fun tbReply() {
+        assertEquals("HELLO", Cat.parseTb("005HELLO"))
+        assertEquals(" HI ", Cat.parseTb("004 HI "))                       // spaces survive
+        assertEquals("AB", Cat.parseTb("902ABCD"))                         // nn limits the text
+        assertEquals("AB", Cat.parseTb("010AB"))                           // fewer characters than announced
+        assertNull(Cat.parseTb("000"))
+        assertNull(Cat.parseTb("0xxAB"))
+        assertNull(Cat.parseTb("0"))
+    }
+    @Test fun framesSplitAcrossReads() {
+        val b = Cat.FrameBuffer()
+        assertEquals(emptyList<String>(), b.feed("FA0000".toByteArray()))
+        assertEquals(listOf("FA00007074000", "IF"), b.feed("7074000;IF;".toByteArray()))
+        assertEquals(emptyList<String>(), b.feed("SM00".toByteArray()))
+        assertEquals(listOf("SM0042"), b.feed("42;".toByteArray()))
+    }
+    @Test fun framesIgnoreCrLfAndKeepSpaces() {
+        val b = Cat.FrameBuffer()
+        assertEquals(listOf("AB", "LC HELLO  WORLD"), b.feed("A\r\nB;LC HELLO  WORLD;".toByteArray()))
+    }
+    @Test fun overlongFragmentIsDiscarded() {
+        val b = Cat.FrameBuffer(maxLen = 5)
+        // terminal-mode garbage: the buffer resets once it exceeds the limit, then recovers
+        assertEquals(listOf("GH"), b.feed("ABCDEFGH;".toByteArray()))
+        assertEquals(listOf("IF"), b.feed("IF;".toByteArray()))
+    }
+    @Test fun emptyFrameIsReported() {
+        assertEquals(listOf(""), Cat.FrameBuffer().feed(";".toByteArray()))   // "SW;" in receive has an empty body
+    }
 }

@@ -21,7 +21,10 @@ import com.hoho.android.usbserial.util.SerialInputOutputManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -96,6 +99,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     val cwDecoder = MutableStateFlow(prefs.getBoolean("decoder", true))
     val showLcd = MutableStateFlow(prefs.getBoolean("lcd", true))
     val bandWarning = MutableStateFlow(prefs.getBoolean("bandwarn", true))
+    val keepScreenOn = MutableStateFlow(prefs.getBoolean("keepon", true))
     val licence = MutableStateFlow(
         runCatching { BandPlan.LicenceClass.valueOf(prefs.getString("licence", "A")!!) }.getOrDefault(BandPlan.LicenceClass.A)
     )
@@ -120,13 +124,13 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     /** deviceName of the UsbDevice behind [port]; detach events for other devices are ignored. */
     private var openDeviceName: String? = null
     private var pollJob: Job? = null
-    private val rx = StringBuilder()
+    private val rx = Cat.FrameBuffer()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val writer = Dispatchers.IO.limitedParallelism(1)
 
     // Tuning: conflate knob movement so the radio sees at most ~25 FA/FB commands/s.
-    @Volatile private var pendingFreq: Long? = null
+    private val freqChannel = Channel<Long>(Channel.CONFLATED)
     @Volatile private var lastUserTune = 0L
     @Volatile private var lastUserCmd = 0L
     @Volatile private var lastRawPrefix: String? = null
@@ -135,6 +139,11 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     /** SSB transmit source (SS) the radio had at connect time, and whether PTT has forced it to USB. */
     @Volatile private var ssOriginal: Int? = null
     @Volatile private var ssOverridden = false
+
+    /** CAT-timeout settings the radio had at connect time, restored when the watchdog is switched off. */
+    @Volatile private var qbOriginal: Int? = null
+    @Volatile private var qcOriginal: Int? = null
+    @Volatile private var watchdogApplied = false
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -172,7 +181,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         getApplication<Application>().unregisterReceiver(receiver)
         disconnect("Closed")
         audio.release()
-        AudioService.stop(getApplication())
+        AudioService.stop(getApplication())   // also covers the case where audio was already off
     }
 
     // ---------------------------------------------------------------- connection
@@ -222,15 +231,19 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { p.rts = false }
         } catch (e: Exception) {
             runCatching { p.close() }
+            runCatching { conn.close() }
             return setStatus("Open failed: ${e.message}")
         }
         port = p
         openDeviceName = device.deviceName
-        rx.setLength(0)
+        rx.clear()
+        qbOriginal = null
+        qcOriginal = null
         ioManager = SerialInputOutputManager(p, object : SerialInputOutputManager.Listener {
             override fun onNewData(data: ByteArray) = onBytes(data)
             override fun onRunError(e: Exception) {
-                viewModelScope.launch { if (_state.value.connected) disconnect("Connection lost") }
+                // Ignore errors of a connection that was already replaced by a newer one.
+                viewModelScope.launch { if (port === p && _state.value.connected) disconnect("Connection lost") }
             }
         }).also { it.start() }
 
@@ -244,8 +257,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val init = buildString {
-            append("VN;FA;FB;IF;AG;RG;KS;SS;")
-            if (catWatchdog.value) append("QC10;QB1;")
+            append("VN;FA;FB;IF;AG;RG;KS;SS;QB;QC;")
+            if (catWatchdog.value) { append("QC10;QB1;"); watchdogApplied = true }
         }
         send(init)
         startPolling()
@@ -258,15 +271,17 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         pollJob = null
         if (p != null) {
             // Never leave the rig transmitting.
-            runCatching { p.write("RX;".toByteArray(), 200) }
+            val bye = "RX;" + Cat.ssRestoreCmd(ssOriginal, ssOverridden) + if (watchdogApplied) Cat.watchdogOffCmd(qbOriginal, qcOriginal) else ""
+            runCatching { p.write(bye.toByteArray(), 200) }
         }
         ioManager?.stop()
         ioManager = null
         port = null
         openDeviceName = null
-        cwQueue.clear()
-        cwJob?.cancel()
+        cwPacer.clear()
+        while (freqChannel.tryReceive().isSuccess) { /* drop stale tuning */ }
         ssOverridden = false
+        watchdogApplied = false
         runCatching { p?.close() }
         _state.update { RadioState(status = reason) }
         // Audio belongs to the radio connection: stop it (and the background service) with it.
@@ -292,7 +307,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 p.write(cmd.toByteArray(Charsets.US_ASCII), 500)
             } catch (e: Exception) {
-                viewModelScope.launch { if (_state.value.connected) disconnect("Write failed: ${e.message}") }
+                viewModelScope.launch { if (port === p && _state.value.connected) disconnect("Write failed: ${e.message}") }
             }
         }
     }
@@ -304,18 +319,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun onBytes(data: ByteArray) {
-        val frames = mutableListOf<String>()
-        synchronized(rx) {
-            for (b in data) {
-                val c = (b.toInt() and 0xFF).toChar()
-                if (c == ';') {
-                    frames += rx.toString(); rx.setLength(0)
-                } else if (c != '\r' && c != '\n') {
-                    rx.append(c)
-                    if (rx.length > 512) rx.setLength(0) // terminal-mode garbage guard
-                }
-            }
-        }
+        val frames = rx.feed(data)
         if (frames.isNotEmpty()) viewModelScope.launch { frames.forEach(::onFrame) }
     }
 
@@ -363,13 +367,11 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             "KY" -> kyReply = body
             "SS" -> if (!ssOverridden) Cat.int(body)?.let { ssOriginal = it }
             "LC" -> _state.update { it.copy(lcd = body) }
-            "TB" -> if (body.length >= 3) {
-                val n = body.substring(1, 3).toIntOrNull() ?: 0
-                val text = body.drop(3).take(n)
-                if (text.isNotEmpty()) _state.update {
-                    it.copy(cwDecoded = (it.cwDecoded + text).takeLast(600))
-                }
+            "TB" -> Cat.parseTb(body)?.let { text ->
+                _state.update { it.copy(cwDecoded = (it.cwDecoded + text).takeLast(600)) }
             }
+            "QB" -> if (qbOriginal == null) qbOriginal = Cat.int(body)
+            "QC" -> if (qcOriginal == null) qcOriginal = Cat.int(body)
         }
     }
 
@@ -398,13 +400,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** At most one FA/FB command per 40 ms; while the knob spins only the newest frequency is sent. */
     private suspend fun freqSender() {
-        while (true) {
-            val f = pendingFreq
-            if (f != null && port != null) {
-                pendingFreq = null
-                send(Cat.freqCmd(_state.value.vfoB, f))
-            }
+        for (f in freqChannel) {
+            if (port != null) send(Cat.freqCmd(_state.value.vfoB, f))
             delay(40)
         }
     }
@@ -412,10 +411,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- controls
 
     fun setFrequency(hz: Long) {
-        if (hz < 100_000 || hz > 60_000_000) return
+        if (!Cat.isTunable(hz)) return
         lastUserTune = System.currentTimeMillis()
         _state.update { if (it.vfoB) it.copy(freqB = hz, opFreq = hz) else it.copy(freqA = hz, opFreq = hz) }
-        pendingFreq = hz
+        freqChannel.trySend(hz)
     }
 
     fun tuneSteps(steps: Int) {
@@ -432,8 +431,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setBand(b: Cat.Band) {
         val m = _state.value.mode
-        val digital = m == 1 || m == 2 || m == 6
-        setFrequency(if (digital) b.digiHz else b.cwHz)
+        setFrequency(if (Cat.isDigitalMode(m)) b.digiHz else b.cwHz)
     }
 
     fun bandUp() = user("BU;FA;FB;IF;")
@@ -458,29 +456,41 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun ritBy(deltaHz: Int) {
         val target = (_state.value.ritHz + deltaHz).coerceIn(-9999, 9999)
         _state.update { it.copy(ritHz = target, ritOn = true) }
-        // Kenwood-style absolute set: RC clears, then RU/RD sets the offset.
-        val cmd = when {
-            target > 0 -> "RC;RT1;RU${"%03d".format(target)};"
-            target < 0 -> "RC;RT1;RD${"%03d".format(-target)};"
-            else -> "RC;"
-        }
-        user("${cmd}IF;")
+        user(Cat.ritCmd(target) + "IF;")
     }
 
     fun setAfGain(qdb: Int) { _state.update { it.copy(afGainQdb = qdb) }; user("AG0$qdb;") }
     fun setRfGain(db: Int) { _state.update { it.copy(rfGainDb = db) }; user("RG$db;") }
-    fun setWpm(w: Int) { _state.update { it.copy(wpm = w) }; user("KS${"%03d".format(w)};") }
+    fun setWpm(w: Int) { _state.update { it.copy(wpm = w) }; user(Cat.keyerSpeedCmd(w)) }
 
-    /** Hold-to-talk. Release always sends RX. */
+    private var pttJob: Job? = null
+
+    /**
+     * Hold-to-talk. Release always sends RX. With the phone mic, TX is keyed only after the
+     * audio thread is actually capturing the mic; if it does not get there in [MIC_READY_MS]
+     * the radio is not keyed at all (it would send a carrier with no audio).
+     */
     fun ptt(on: Boolean) {
         if (!_state.value.connected || sweeping) return
         _state.update { it.copy(ptt = on) }
         val mic = audioOn.value && phoneMicTx.value
+        pttJob?.cancel()
         if (on) {
-            if (mic) audio.setTransmit(true)
-            // SS0 = take SSB transmit audio from USB (the phone).
-            if (mic) ssOverridden = true
-            user(if (mic) "SS0;TX;" else "TX;")
+            pttJob = viewModelScope.launch {
+                if (mic) {
+                    audio.setTransmit(true)
+                    val ready = withTimeoutOrNull(MIC_READY_MS) { audio.state.first { it.transmitting } } != null
+                    if (!ready) {
+                        audio.setTransmit(false)
+                        _state.update { it.copy(ptt = false) }
+                        addLog(false, "PTT refused: the phone microphone did not start (see Audio tab)")
+                        return@launch
+                    }
+                    ssOverridden = true
+                }
+                // SS0 = take SSB transmit audio from USB (the phone).
+                user(if (mic) "SS0;TX;" else "TX;")
+            }
         } else {
             // Hand the transmit source back to what the radio had (e.g. its own microphone).
             user("RX;" + Cat.ssRestoreCmd(ssOriginal, ssOverridden) + "IF;")
@@ -499,39 +509,39 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
             user("MD8;")
         } else {
             _state.update { it.copy(tuning = false) }
-            val back = if (modeBeforeTune in listOf(1, 2, 3, 5, 6, 7, 9)) "MD$modeBeforeTune;" else ""
+            val back = if (Cat.isRestorableMode(modeBeforeTune)) "MD$modeBeforeTune;" else ""
             user("MD0;${back}RX;IF;")
         }
     }
 
-    fun stopAll() = send("RX;")
-
-    private val cwQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    private var cwJob: Job? = null
     @Volatile private var kyReply: String? = null
+
+    /** Shown in the CW tab when a message was refused or dropped. */
+    val cwNotice = MutableStateFlow<String?>(null)
 
     /**
      * The QMX keeps only 80 characters of KY text and rejects a message that would overflow it,
      * so a long text is sent chunk by chunk, each one only after the radio reports room.
      */
+    private val cwPacer = CwPacer(
+        scope = viewModelScope,
+        ready = ::waitForKyRoom,
+        transmit = { chunk -> addLog(true, chunk); user(chunk) },
+        onDropped = {
+            addLog(false, "CW: the QMX did not free its text buffer; rest of the message dropped")
+            cwNotice.value = "The QMX did not accept the rest of the message."
+        },
+    )
+
     fun sendCw(text: String) {
+        if (Cat.hasPlaceholderCall(text)) {
+            cwNotice.value = "Replace N0CALL with your callsign first (long-press the memory to edit it)."
+            return
+        }
         val cmds = Cat.kyCommands(text, ts480KyCompat.value)
         if (cmds.isEmpty()) return
-        cwQueue.addAll(cmds)
-        if (cwJob?.isActive != true) cwJob = viewModelScope.launch { pumpCw() }
-    }
-
-    private suspend fun pumpCw() {
-        while (true) {
-            val chunk = cwQueue.poll() ?: return
-            if (!waitForKyRoom()) {
-                cwQueue.clear()
-                addLog(false, "CW: the QMX did not free its text buffer; rest of the message dropped")
-                return
-            }
-            addLog(true, chunk)
-            user(chunk)
-        }
+        cwNotice.value = null
+        cwPacer.enqueue(cmds)
     }
 
     /** Polls `KY;` until the radio can take another chunk; false after 2 s without a usable reply. */
@@ -547,8 +557,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun abortCw() {
-        cwQueue.clear()
-        cwJob?.cancel()
+        cwPacer.clear()
         user(if (ts480KyCompat.value) "KY ${" ".repeat(24)};RX;" else "RX;")
     }
 
@@ -573,6 +582,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun rawCommand(input: String) {
         val cmd = Cat.sanitizeRaw(input)
         if (cmd.isEmpty()) return
+        if (port == null) { addLog(false, "Not connected: $cmd was not sent"); return }
         lastRawPrefix = cmd.take(2).uppercase()
         addLog(true, cmd)
         user(cmd)
@@ -581,7 +591,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     fun setBool(key: String, flow: MutableStateFlow<Boolean>, v: Boolean) {
         flow.value = v
         prefs.edit().putBoolean(key, v).apply()
-        if (key == "watchdog" && port != null) send(if (v) "QC10;QB1;" else "QB0;")
+        if (key == "watchdog" && port != null) {
+            send(if (v) "QC10;QB1;" else Cat.watchdogOffCmd(qbOriginal, qcOriginal))
+            watchdogApplied = v
+        }
     }
 
     // ---------------------------------------------------------------- audio
@@ -652,8 +665,9 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         val vfoB = s0.vfoB
         val savedFreq = s0.activeFreq
         val savedMode = s0.mode
-        sweepJob = viewModelScope.launch(Dispatchers.IO) {
-            sweeping = true
+        // Set before launch: the PTT/TUNE guards and the poller read it from other threads.
+        sweeping = true
+        val job = viewModelScope.launch(Dispatchers.IO) {
             _sweep.value = SweepState(running = true, band = band, targetHz = targetHz, total = freqs.size)
             _state.update { it.copy(tuning = true, powerW = null, swr = null) }
             val points = mutableListOf<Antenna.Point>()
@@ -695,10 +709,11 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 // Always unkey and restore, also when cancelled.
-                send("MD0;" + (if (savedMode in listOf(1, 2, 3, 5, 6, 7, 9)) "MD$savedMode;" else "") + "RX;" +
+                send("MD0;" + (if (Cat.isRestorableMode(savedMode)) "MD$savedMode;" else "") + "RX;" +
                     (if (savedFreq > 0) Cat.freqCmd(vfoB, savedFreq) else "") + "IF;")
                 lastUserTune = System.currentTimeMillis()
-                _state.update { it.copy(tuning = false, opFreq = savedFreq) }
+                // After a disconnect the state was reset already: do not write a frequency into it.
+                _state.update { if (it.connected) it.copy(tuning = false, opFreq = savedFreq) else it }
                 sweeping = false
                 val len = wireLength.value.replace(",", ".").toDoubleOrNull()?.takeIf { it > 0 }
                 _sweep.update {
@@ -710,6 +725,9 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        sweepJob = job
+        // Also runs when the job was cancelled before it ever started (its finally never ran).
+        job.invokeOnCompletion { if (sweepJob === job) sweeping = false }
     }
 
     fun stopSweep() {
@@ -730,6 +748,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        const val MIC_READY_MS = 600L
         const val ACTION_USB_PERMISSION = "de.nyxnord.pocketqmx.USB_PERMISSION"
         val DEFAULT_MEMS = listOf("CQ CQ DE N0CALL N0CALL K", "TU 5NN K", "QRZ?", "73 TU EE")
     }

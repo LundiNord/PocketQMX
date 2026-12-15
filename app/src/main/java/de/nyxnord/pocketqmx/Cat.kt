@@ -13,12 +13,28 @@ object Cat {
 
     enum class Mode(val code: Int, val label: String) {
         LSB(1, "LSB"), USB(2, "USB"), CW(3, "CW"), AM(5, "AM"),
-        DIGI(6, "DIGI"), CWR(7, "CW-R");
+        DIGI(6, "DIGI"), CWR(7, "CW-R"), DIGIR(9, "DIGI-R");
 
         companion object {
             fun of(code: Int): Mode? = entries.firstOrNull { it.code == code }
         }
     }
+
+    /** Modes the app can put the radio back into (everything except SWR tune mode 8 and unknown codes). */
+    fun isRestorableMode(code: Int) = Mode.of(code) != null
+
+    /** Modes where a band button goes to the FT8 frequency instead of the CW one. */
+    fun isDigitalMode(code: Int) = code == 1 || code == 2 || code == 6 || code == 9
+
+    /** The band button whose legal range contains [hz] (ranges come from [BandPlan], the one band table). */
+    fun bandOf(hz: Long): Band? = bands.firstOrNull { b ->
+        BandPlan.germany.firstOrNull { it.name == "${b.name} m" }?.let { hz in it.lowHz..it.highHz } == true
+    }
+
+    /** Tuning range the app accepts for a typed or stepped frequency. */
+    const val MIN_HZ = 100_000L
+    const val MAX_HZ = 60_000_000L
+    fun isTunable(hz: Long) = hz in MIN_HZ..MAX_HZ
 
     data class Band(val name: String, val cwHz: Long, val digiHz: Long)
 
@@ -85,11 +101,68 @@ object Cat {
         else t.chunked(70).map { "KY $it;" }
     }
 
-    /** Sanitize a user-typed raw command: strip CR/LF, ensure ';' terminator. */
+    /**
+     * Sanitize a user-typed raw command: strip CR/LF, upper-case the two-letter command
+     * (the radio rejects "fa;"; menu paths and values after it are left as typed), ensure ';'.
+     */
     fun sanitizeRaw(input: String): String {
         val s = input.replace("\r", "").replace("\n", "").trim()
         if (s.isEmpty()) return ""
-        return if (s.endsWith(";")) s else "$s;"
+        val cmd = s.take(2).uppercase() + s.drop(2)
+        return if (cmd.endsWith(";")) cmd else "$cmd;"
+    }
+
+    /** RIT set sequence. RC clears first so it is correct in both "CAT RU and RD" modes (absolute/relative). */
+    fun ritCmd(target: Int): String = when {
+        target > 0 -> "RC;RT1;RU${pad3(target)};"
+        target < 0 -> "RC;RT1;RD${pad3(-target)};"
+        else -> "RC;"
+    }
+
+    fun keyerSpeedCmd(wpm: Int) = "KS${pad3(wpm)};"
+
+    // Locale.ROOT: the default locale may use non-ASCII digits, which must never reach the radio.
+    private fun pad3(n: Int) = String.format(java.util.Locale.ROOT, "%03d", n)
+
+    /** Command that undoes the CAT-timeout watchdog: the radio's own QC/QB values, or QB0 if they are unknown. */
+    fun watchdogOffCmd(originalQb: Int?, originalQc: Int?): String =
+        if (originalQb == null) "QB0;"
+        else (originalQc?.let { "QC$it;" } ?: "") + "QB$originalQb;"
+
+    /** Text of a TB reply body ("tnns": t = KY state, nn = count, s = decoded text), or null if empty/malformed. */
+    fun parseTb(body: String): String? {
+        if (body.length < 3) return null
+        val n = body.substring(1, 3).toIntOrNull() ?: return null
+        return body.drop(3).take(n).takeIf { it.isNotEmpty() }
+    }
+
+    /** The default CW memory contains a placeholder callsign that must not go on air. */
+    fun hasPlaceholderCall(text: String) = text.uppercase().contains("N0CALL")
+
+    /**
+     * Splits the serial byte stream into replies. CR/LF are dropped, ';' ends a reply, and an
+     * over-long fragment (the radio in terminal mode) is discarded.
+     */
+    class FrameBuffer(private val maxLen: Int = 512) {
+        private val sb = StringBuilder()
+
+        @Synchronized
+        fun feed(data: ByteArray): List<String> {
+            val frames = mutableListOf<String>()
+            for (b in data) {
+                val c = (b.toInt() and 0xFF).toChar()
+                if (c == ';') {
+                    frames += sb.toString(); sb.setLength(0)
+                } else if (c != '\r' && c != '\n') {
+                    sb.append(c)
+                    if (sb.length > maxLen) sb.setLength(0)
+                }
+            }
+            return frames
+        }
+
+        @Synchronized
+        fun clear() = sb.setLength(0)
     }
 
     /**
@@ -133,12 +206,15 @@ object Cat {
         val mhz = hz / 1_000_000
         val khz = (hz / 1_000) % 1_000
         val h = hz % 1_000
-        return "%d.%03d.%03d".format(mhz, khz, h)
+        return String.format(java.util.Locale.ROOT, "%d.%03d.%03d", mhz, khz, h)
     }
 
     /** Accepts "7074", "7074.5" (kHz) or "7.074" (MHz) or "7074000" (Hz). */
     fun parseUserFreq(s: String): Long? {
-        val v = s.trim().replace(",", ".").toDoubleOrNull() ?: return null
+        var t = s.trim()
+        // "7.074.000" (the display format): dots are digit groups, not a decimal point.
+        if (Regex("""\d{1,3}(\.\d{3}){2,}""").matches(t)) t = t.replace(".", "")
+        val v = t.replace(",", ".").toDoubleOrNull() ?: return null
         val hz = when {
             v <= 0 -> return null
             v < 100 -> v * 1_000_000         // MHz
