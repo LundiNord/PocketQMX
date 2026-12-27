@@ -198,4 +198,36 @@ class CatTest {
     @Test fun emptyFrameIsReported() {
         assertEquals(listOf(""), Cat.FrameBuffer().feed(";".toByteArray()))   // "SW;" in receive has an empty body
     }
+
+    // ---- keying
+    @Test fun leavingTuneModeUnkeysAndUsesADocumentedMode() {
+        assertEquals("RX;MD1;RX;", Cat.leaveTuneCmd(1))
+        // unknown (0) or tune mode itself (8): go to CW, never "MD0" and never stay in tune mode
+        assertEquals("RX;MD3;RX;", Cat.leaveTuneCmd(0))
+        assertEquals("RX;MD3;RX;", Cat.leaveTuneCmd(8))
+    }
+
+    @Test fun unkeyIsRecognisedAsAWholeCommand() {
+        assertTrue(Cat.unkeys("RX;"))
+        assertTrue(Cat.unkeys("RX;SS2;IF;"))
+        assertTrue(Cat.unkeys("KD0;"))
+        assertFalse(Cat.unkeys("KY 73 TNX RX;"))
+        assertFalse(Cat.unkeys("IF;SM;"))
+    }
+
+    @Test fun rawCommandsThatKeyTheRadio() {
+        for (c in listOf("TX;", "tq1;", "KD1;", "MD8;", "KY CQ;", "FA;TX;")) assertTrue(c, Cat.canKey(c))
+        for (c in listOf("RX;", "TQ0;", "TQ;", "KD0;", "MD3;", "KY;", "FA;", "MMTX;")) assertFalse(c, Cat.canKey(c))
+    }
+
+    @Test fun cwStop() {
+        assertEquals("RX;", Cat.cwStopCmd(false))
+        assertEquals("KY " + " ".repeat(24) + ";RX;", Cat.cwStopCmd(true))
+    }
+
+    @Test fun tbReportsWhetherTextIsBeingSent() {
+        assertEquals(false, Cat.tbSending("000"))
+        assertEquals(true, Cat.tbSending("902AB"))
+        assertNull(Cat.tbSending(""))
+    }
 }

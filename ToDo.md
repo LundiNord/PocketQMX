@@ -6,9 +6,10 @@ against the manual or on hardware.
 
 ## Open
 
-- [ ] **`MD0;` in `tune(false)` and the sweep `finally` — *unverified*.** The CAT manual lists MD 1, 2, 3, 5, 6, 7, 8, 9 only.
-      Probably a redundant no-op (restoring the previous mode already leaves SWR mode). Check on a radio whether it answers `?;`,
-      then remove it.
+- [ ] **Check on a radio: leaving SWR tune mode.** `MD0;` is not in the CAT manual and is gone; the app now sends
+      `RX;MD<previous>;RX;` after TUNE and after every sweep step. Confirm that the carrier stops between steps.
+- [ ] **Check on a radio: does `RX;` empty the KY text buffer** when TS-480 compatibility is off? The manual does not say.
+      If not, "Stop" on the CW tab leaves up to 80 characters to be sent.
 - [ ] **Hardware check of the fixes** (see list below), especially CW pacing (`KY;` reply values), PTT with the phone mic
       (600 ms mic-ready timeout may need tuning on slow phones) and the audio retry after a USB replug.
 - [ ] **Deprecation:** `ScrollableTabRow` → `PrimaryScrollableTabRow` (compiler warning).

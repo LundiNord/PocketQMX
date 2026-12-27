@@ -119,6 +119,24 @@ object Cat {
         else -> "RC;"
     }
 
+    /**
+     * Stops SWR tune mode (MD8) and goes back to [mode]. There is no "mode 0" in the CAT manual, so
+     * leaving means RX plus a real mode; RX on both sides because it must end keyed off either way.
+     * With an unknown previous mode, CW is used rather than staying in tune mode.
+     */
+    fun leaveTuneCmd(mode: Int) = "RX;MD${if (isRestorableMode(mode)) mode else Mode.CW.code};RX;"
+
+    /** Ends CW text sending. In TS-480 mode an all-blank message stops it. */
+    fun cwStopCmd(ts480Compat: Boolean) = (if (ts480Compat) "KY ${" ".repeat(24)};" else "") + "RX;"
+
+    /** Whether [cmd] ends a transmission. Compares whole commands: "KY TNX RX;" is only text. */
+    fun unkeys(cmd: String): Boolean = cmd.split(';').any { it == "RX" || it == "KD0" }
+
+    /** Whether a raw command (possibly several, ';'-separated) can make the radio transmit. */
+    fun canKey(cmd: String): Boolean = cmd.split(';').map { it.trim().uppercase() }.any {
+        it == "TX" || it == "TQ1" || it == "KD1" || it == "MD8" || it.startsWith("KY ")
+    }
+
     fun keyerSpeedCmd(wpm: Int) = "KS${pad3(wpm)};"
 
     // Locale.ROOT: the default locale may use non-ASCII digits, which must never reach the radio.
@@ -128,6 +146,9 @@ object Cat {
     fun watchdogOffCmd(originalQb: Int?, originalQc: Int?): String =
         if (originalQb == null) "QB0;"
         else (originalQc?.let { "QC$it;" } ?: "") + "QB$originalQb;"
+
+    /** Whether a TB reply body says a KY message is being sent (its first character is not 0). */
+    fun tbSending(body: String): Boolean? = body.firstOrNull()?.digitToIntOrNull()?.let { it != 0 }
 
     /** Text of a TB reply body ("tnns": t = KY state, nn = count, s = decoded text), or null if empty/malformed. */
     fun parseTb(body: String): String? {

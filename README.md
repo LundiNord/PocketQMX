@@ -56,7 +56,12 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
 ## Safety behaviour
 - The DTR and RTS lines are held low, because QMX firmware can key CW/PTT from DTR.
 - The app never sends CR/LF, because a carriage return switches the QMX port into terminal mode.
-- `RX;` is sent when you release PTT or TUNE, when the app goes to the background, and when the app disconnects.
+- `RX;` is sent when you release PTT or TUNE, when the app disconnects, and first thing when it connects (the radio may
+  still be transmitting if the link dropped). Going to the background ends every transmission the app started, including
+  CW messages and console commands.
+- Settings the app changes on the radio (SSB source, SWR tune mode, CAT timeout) are put back, after a dropped link on
+  the next connect.
+- Frequency, VFO and mode controls are locked during an antenna sweep.
 - The optional TX watchdog (on by default) sets the QMX CAT timeout to 10 s (`QC10;QB1;`), so the radio drops out of
   transmit if the phone or cable goes away. This is a session-only setting and is not saved to the radio's EEPROM.
 
@@ -70,6 +75,8 @@ The release APK is unsigned; sign it with `apksigner` from the Android build too
 
 ## Code
 - `Cat.kt`: CAT protocol helpers (IF parsing, command builders). Unit tested in `app/src/test`.
+- `RadioOverrides.kt`: what the app has changed on the radio and how to put it back. Unit tested.
+- `CwPacer.kt`: feeds long CW texts to the radio as its buffer empties. Unit tested.
 - `QmxViewModel.kt`: USB serial connection (usb-serial-for-android), polling, and radio state
 - `MainActivity.kt`: Jetpack Compose UI
 

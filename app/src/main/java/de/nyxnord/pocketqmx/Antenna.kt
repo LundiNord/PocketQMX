@@ -37,6 +37,15 @@ object Antenna {
     fun analyzeSweep(points: List<Point>, expected: Int, targetHz: Long, lengthMetres: Double?): Verdict? =
         if (points.size < expected) null else analyze(points, targetHz, lengthMetres)
 
+    /**
+     * Message for a sweep that ran to its end or was [aborted] with a reason. The reason wins: a
+     * protection trip at the first step also means there are no readings.
+     */
+    fun sweepMessage(aborted: String?, points: List<Point>): String? = aborted
+        ?: if (points.none { it.swr != null })
+            "The QMX did not report SWR in tune mode, so the antenna can't be measured this way."
+        else null
+
     fun analyze(points: List<Point>, targetHz: Long, lengthMetres: Double?): Verdict {
         val valid = points.filter { it.swr != null }.sortedBy { it.hz }
         if (valid.size < 3) return Verdict(Kind.NO_DATA)

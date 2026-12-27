@@ -94,4 +94,11 @@ class AntennaTest {
         val pts = sweep(7_100_000)
         assertEquals(Kind.OK, Antenna.analyzeSweep(pts, expected = pts.size, targetHz = 7_100_000, lengthMetres = 20.0)!!.kind)
     }
+
+    @Test fun abortReasonWinsOverMissingReadings() {
+        val none = listOf(Antenna.Point(7_002_000, null))
+        assertEquals("tripped", Antenna.sweepMessage("tripped", none))
+        assertTrue(Antenna.sweepMessage(null, none)!!.contains("did not report SWR"))
+        assertNull(Antenna.sweepMessage(null, listOf(Antenna.Point(7_002_000, 1.5))))
+    }
 }

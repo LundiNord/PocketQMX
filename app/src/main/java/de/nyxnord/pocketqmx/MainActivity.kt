@@ -69,10 +69,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) {
-            vm.handleIntent(intent)
-            if (intent?.action != "android.hardware.usb.action.USB_DEVICE_ATTACHED") vm.connect()
-        }
+        vm.onStart(intent, restored = savedInstanceState != null)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -97,10 +94,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         // Safety: never keep transmitting when the app leaves the screen.
-        val s = vm.state.value
-        if (vm.sweeping) vm.stopSweep()
-        if (s.ptt) vm.ptt(false)
-        if (s.tuning) vm.tune(false)
+        vm.onBackground()
     }
 }
 
@@ -128,7 +122,10 @@ fun App(vm: QmxViewModel) {
         FirmwareNotice(s)
         TxBar(s, vm)
         // Five tabs don't fit on narrow phones without wrapping; scroll instead.
-        ScrollableTabRow(selectedTabIndex = tab, containerColor = Color.Transparent, edgePadding = 0.dp) {
+        SecondaryScrollableTabRow(
+            selectedTabIndex = tab, containerColor = Color.Transparent,
+            contentColor = TabRowDefaults.primaryContentColor, edgePadding = 0.dp
+        ) {
             listOf("Radio", "Audio", "CW", "Antenna", "Console").forEachIndexed { i, t ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t, maxLines = 1, softWrap = false) })
             }
@@ -179,6 +176,7 @@ private fun TopBar(s: RadioState, vm: QmxViewModel) {
 private fun Display(s: RadioState, vm: QmxViewModel) {
     var editing by remember { mutableStateOf(false) }
     val showLcd by vm.showLcd.collectAsStateWithLifecycle()
+    val sweep by vm.sweep.collectAsStateWithLifecycle()
     Card(
         Modifier
             .fillMaxWidth()
@@ -217,7 +215,7 @@ private fun Display(s: RadioState, vm: QmxViewModel) {
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = s.connected) { editing = true }
+                    .clickable(enabled = s.connected && !sweep.running) { editing = true }
                     .padding(vertical = 4.dp)
             )
             Row {
@@ -450,6 +448,9 @@ private fun HoldButton(
 @Composable
 private fun RadioTab(s: RadioState, vm: QmxViewModel) {
     val step by vm.stepHz.collectAsStateWithLifecycle()
+    val sweep by vm.sweep.collectAsStateWithLifecycle()
+    // The antenna sweep transmits: nothing may move its frequency or mode meanwhile.
+    val canTune = s.connected && !sweep.running
     Column(
         Modifier
             .fillMaxSize()
@@ -469,37 +470,37 @@ private fun RadioTab(s: RadioState, vm: QmxViewModel) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            StepButton("−", s.connected) { vm.tuneSteps(-1) }
-            TuningKnob(enabled = s.connected) { vm.tuneSteps(it) }
-            StepButton("+", s.connected) { vm.tuneSteps(1) }
+            StepButton("−", canTune) { vm.tuneSteps(-1) }
+            TuningKnob(enabled = canTune) { vm.tuneSteps(it) }
+            StepButton("+", canTune) { vm.tuneSteps(1) }
         }
 
         Section("Band") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Cat.bands.forEach { b ->
                     val on = Cat.bandOf(s.activeFreq)?.name == b.name
-                    FilterChip(selected = on, enabled = s.connected, onClick = { vm.setBand(b) }, label = { Text("${b.name}m") })
+                    FilterChip(selected = on, enabled = canTune, onClick = { vm.setBand(b) }, label = { Text("${b.name}m") })
                 }
-                AssistChip(enabled = s.connected, onClick = { vm.bandDown() }, label = { Text("Band ▼") })
-                AssistChip(enabled = s.connected, onClick = { vm.bandUp() }, label = { Text("Band ▲") })
+                AssistChip(enabled = canTune, onClick = { vm.bandDown() }, label = { Text("Band ▼") })
+                AssistChip(enabled = canTune, onClick = { vm.bandUp() }, label = { Text("Band ▲") })
             }
         }
 
         Section("Mode") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Cat.Mode.entries.forEach { m ->
-                    FilterChip(selected = s.mode == m.code, enabled = s.connected, onClick = { vm.setMode(m) }, label = { Text(m.label) })
+                    FilterChip(selected = s.mode == m.code, enabled = canTune, onClick = { vm.setMode(m) }, label = { Text(m.label) })
                 }
             }
         }
 
         Section("VFO") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = !s.split && !s.vfoB, enabled = s.connected, onClick = vm::vfoA, label = { Text("A") })
-                FilterChip(selected = s.vfoB, enabled = s.connected, onClick = vm::vfoB, label = { Text("B") })
-                FilterChip(selected = s.split, enabled = s.connected, onClick = vm::splitOn, label = { Text("Split") })
-                AssistChip(enabled = s.connected, onClick = vm::copyAtoB, label = { Text("A → B") })
-                AssistChip(enabled = s.connected, onClick = vm::swapAB, label = { Text("A ⇄ B") })
+                FilterChip(selected = !s.split && !s.vfoB, enabled = canTune, onClick = vm::vfoA, label = { Text("A") })
+                FilterChip(selected = s.vfoB, enabled = canTune, onClick = vm::vfoB, label = { Text("B") })
+                FilterChip(selected = s.split, enabled = canTune, onClick = vm::splitOn, label = { Text("Split") })
+                AssistChip(enabled = canTune, onClick = vm::copyAtoB, label = { Text("A → B") })
+                AssistChip(enabled = canTune, onClick = vm::swapAB, label = { Text("A ⇄ B") })
             }
         }
 
@@ -589,7 +590,7 @@ private fun CwTab(s: RadioState, vm: QmxViewModel) {
     ) {
         if (s.mode != 3 && s.mode != 7 && s.connected) {
             Text("The radio is not in CW mode.", color = Amber, fontSize = 13.sp)
-            Button(onClick = { vm.setMode(Cat.Mode.CW) }) { Text("Switch to CW") }
+            Button(enabled = !s.tuning, onClick = { vm.setMode(Cat.Mode.CW) }) { Text("Switch to CW") }
         }
         notice?.let { Text(it, color = TxRed, fontSize = 13.sp) }
         Section("Keyer speed  ${s.wpm?.let { "$it WPM" } ?: "--"}") {
@@ -726,7 +727,7 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
             }
         }
         Section("Speaker volume  ×%.1f".format(rxGain)) {
-            Slider(value = rxGain, onValueChange = vm::setRxGain, valueRange = 0f..6f)
+            ValueSlider(value = rxGain, onValueChange = vm::setRxGain, valueRange = 0f..6f)
             Meter("RX", a.rxLevel, if (a.running && !a.transmitting) "%.0f%%".format(a.rxLevel * 100) else "--", Color(0xFF66BB6A))
         }
 
@@ -746,7 +747,7 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
                 }
             }
             Section("Mic gain  ×%.1f".format(micGain)) {
-                Slider(value = micGain, onValueChange = vm::setMicGain, valueRange = 0f..6f)
+                ValueSlider(value = micGain, onValueChange = vm::setMicGain, valueRange = 0f..6f)
                 Meter(
                     "MIC", a.micLevel,
                     if (a.transmitting) "%.0f%%".format(a.micLevel * 100) else "PTT",
@@ -756,8 +757,8 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
             if (s.mode != 1 && s.mode != 2 && s.connected) {
                 Text("The radio is not in LSB/USB mode.", color = Amber, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { vm.setMode(Cat.Mode.LSB) }) { Text("LSB") }
-                    OutlinedButton(onClick = { vm.setMode(Cat.Mode.USB) }) { Text("USB") }
+                    OutlinedButton(enabled = !s.tuning, onClick = { vm.setMode(Cat.Mode.LSB) }) { Text("LSB") }
+                    OutlinedButton(enabled = !s.tuning, onClick = { vm.setMode(Cat.Mode.USB) }) { Text("USB") }
                 }
             }
             Text(
@@ -1047,11 +1048,25 @@ private fun SettingSwitch(title: String, desc: String, checked: Boolean, onChang
     }
 }
 
+/** A slider that always shows [value]; rememberSliderState() would only use it as the starting position. */
+@Composable
+private fun ValueSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    enabled: Boolean = true,
+    onValueChangeFinished: (() -> Unit)? = null,
+) {
+    val state = remember(valueRange) { SliderState(value, trackRange = valueRange) }
+    state.value = value
+    Slider(state = state, onValueChange = onValueChange, enabled = enabled, onValueChangeFinished = onValueChangeFinished)
+}
+
 /** A slider that follows the radio's value but only sends a command when released. */
 @Composable
 private fun SendOnRelease(value: Int, range: IntRange, enabled: Boolean, onSet: (Int) -> Unit) {
     var dragging by remember { mutableStateOf<Float?>(null) }
-    Slider(
+    ValueSlider(
         value = dragging ?: value.toFloat().coerceIn(range.first.toFloat(), range.last.toFloat()),
         onValueChange = { dragging = it },
         onValueChangeFinished = { dragging?.let { onSet(it.roundToInt()) }; dragging = null },
