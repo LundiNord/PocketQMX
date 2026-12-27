@@ -9,7 +9,6 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -203,9 +202,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!usb.hasPermission(driver.device)) {
             val app = getApplication<Application>()
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val pi = PendingIntent.getBroadcast(
-                app, 0, Intent(ACTION_USB_PERMISSION).setPackage(app.packageName), flags
+                app, 0, Intent(ACTION_USB_PERMISSION).setPackage(app.packageName), PendingIntent.FLAG_MUTABLE
             )
             setStatus("Waiting for USB permission…")
             usb.requestPermission(driver.device, pi)
@@ -884,7 +882,4 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 internal fun isSameUsbDevice(openName: String?, detachedName: String?): Boolean =
     openName != null && openName == detachedName
 
-@Suppress("DEPRECATION")
-private fun Intent.usbDevice(): UsbDevice? =
-    if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-    else getParcelableExtra(UsbManager.EXTRA_DEVICE)
+private fun Intent.usbDevice(): UsbDevice? = getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)

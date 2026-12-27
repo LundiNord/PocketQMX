@@ -3,7 +3,6 @@ package de.nyxnord.pocketqmx
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
@@ -682,7 +681,7 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
     val micGain by vm.micGain.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
     var denied by remember { mutableStateOf(false) }
-    // Mic permission is required; notification permission (Android 13+) is optional:
+    // Mic permission is required; notification permission is optional:
     // without it the background service still runs, the notification is just hidden.
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         val ok = res[Manifest.permission.RECORD_AUDIO] == true ||
@@ -695,8 +694,7 @@ private fun AudioTab(s: RadioState, vm: QmxViewModel) {
         val needed = buildList {
             if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 33 &&
-                ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                 add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (needed.isEmpty()) vm.userSetAudio(true) else permission.launch(needed.toTypedArray())

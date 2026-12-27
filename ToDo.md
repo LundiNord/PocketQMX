@@ -12,7 +12,6 @@ against the manual or on hardware.
       If not, "Stop" on the CW tab leaves up to 80 characters to be sent.
 - [ ] **Hardware check of the fixes** (see list below), especially CW pacing (`KY;` reply values), PTT with the phone mic
       (600 ms mic-ready timeout may need tuning on slow phones) and the audio retry after a USB replug.
-- [ ] **Deprecation:** `ScrollableTabRow` → `PrimaryScrollableTabRow` (compiler warning).
 - [ ] **Tests that still need refactoring to be possible**
   - `QmxViewModel` sweep state machine and PTT/TUNE guards: needs the serial port behind an interface / a fake.
   - `AudioBridge` loop (routing loss, retry after an exception): needs the Android audio classes behind an interface.

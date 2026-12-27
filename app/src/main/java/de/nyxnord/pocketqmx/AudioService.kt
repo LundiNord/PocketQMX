@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -39,8 +38,7 @@ class AudioService : Service() {
                 val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Radio audio on"
                 try {
                     ServiceCompat.startForeground(
-                        this, NOTIFICATION_ID, build(this, text),
-                        if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+                        this, NOTIFICATION_ID, build(this, text), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     )
                 } catch (e: Exception) {
                     // e.g. started while the app was not in the foreground.
