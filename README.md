@@ -61,7 +61,7 @@ Android offers to open Pocket QMX. Tick "always" and the app connects automatica
   transmit if the phone or cable goes away. This is a session-only setting and is not saved to the radio's EEPROM.
 
 ## Build
-Requires JDK 17+ and the Android SDK (platform 36).
+Requires JDK 17+ and the Android SDK (platform 37.1).
 
     ./gradlew assembleRelease
     # -> app/build/outputs/apk/release/app-release-unsigned.apk
