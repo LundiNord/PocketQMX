@@ -190,7 +190,8 @@ class AudioBridge(context: Context) {
             )
             .setBufferSizeInBytes(max(min, FRAME * 2 * 4))
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            // No PERFORMANCE_MODE_LOW_LATENCY: the fast mixer path on USB/Bluetooth routes has been
+            // seen to stall Android's audioserver (watchdog abort) while routes change. 10 ms is not needed.
             .build().also { t -> dev?.let { t.preferredDevice = it }; t.play() }
     }
 
@@ -224,7 +225,16 @@ class AudioBridge(context: Context) {
         var speakerId = -1
         var seenRemovals = usbRemovals
         var frames = 0
+        var failStreak = 0
+        var speakerPausedForTx = false
         val buf = ShortArray(FRAME)
+
+        // After a failure, wait longer each time (0.5 s .. 5 s). Re-creating streams in a tight loop
+        // while the audio system is busy or restarting only makes things worse.
+        fun backoff() {
+            Thread.sleep(minOf(5000L, 500L shl minOf(failStreak, 4)))
+            failStreak++
+        }
 
         fun closeRec() { runCatching { rec?.stop() }; rec?.release(); rec = null }
         fun closeToRadio() { runCatching { toRadio?.stop() }; toRadio?.release(); toRadio = null }
@@ -300,13 +310,13 @@ class AudioBridge(context: Context) {
                     if (n <= 0) {
                         // Read error: the device most likely went away.
                         if (!tx) radioLost() else closeRec()
-                        Thread.sleep(100); continue
+                        backoff(); continue
                     }
 
                     // Every 50 ms, make sure the streams still go where we think they go.
                     if (frames++ % 5 == 0) {
-                        if (!tx && routedAway(rec!!.routedDevice)) { radioLost(); Thread.sleep(300); continue }
-                        if (tx && routedAway(toRadio?.routedDevice)) { radioLost(); Thread.sleep(300); continue }
+                        if (!tx && routedAway(rec!!.routedDevice)) { radioLost(); backoff(); continue }
+                        if (tx && routedAway(toRadio?.routedDevice)) { radioLost(); backoff(); continue }
                     }
 
                     val gain = if (tx) micGain else rxGain
@@ -318,19 +328,26 @@ class AudioBridge(context: Context) {
                     }
                     val level = peak / 32768f
                     if (tx) {
-                        toRadio?.write(buf, 0, n)
+                        // Pause the speaker stream while transmitting rather than letting it starve.
+                        if (!speakerPausedForTx) { silenceSpeaker(); speakerPausedForTx = true }
+                        val w = toRadio?.write(buf, 0, n) ?: 0
+                        if (w < 0) throw IllegalStateException("radio output stream failed ($w)")
                         _state.update { it.copy(micLevel = level, rxLevel = 0f) }
                     } else {
+                        speakerPausedForTx = false
                         speaker?.let { sp ->
                             if (sp.playState != AudioTrack.PLAYSTATE_PLAYING) sp.play()
-                            sp.write(buf, 0, n)
+                            val w = sp.write(buf, 0, n)
+                            // e.g. ERROR_DEAD_OBJECT after the audio system restarted: rebuild the streams.
+                            if (w < 0) throw IllegalStateException("speaker stream failed ($w)")
                         }
                         _state.update { it.copy(rxLevel = level, micLevel = 0f) }
                     }
+                    failStreak = 0
                 } catch (e: Exception) {
                     resetStreams()
                     _state.update { it.copy(error = "Audio error: ${e.message ?: e}. Retrying…", rxLevel = 0f, micLevel = 0f) }
-                    Thread.sleep(500)
+                    backoff()
                 }
             }
         } catch (e: Exception) {
