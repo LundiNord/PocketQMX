@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -42,7 +43,8 @@ class AudioService : Service() {
                         if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
                     )
                 } catch (e: Exception) {
-                    // e.g. started while the app was not in the foreground: give up quietly.
+                    // e.g. started while the app was not in the foreground.
+                    Log.w(TAG, "Can't run in the foreground; audio may stop in the background", e)
                     stopSelf()
                 }
             }
@@ -52,6 +54,7 @@ class AudioService : Service() {
     }
 
     companion object {
+        private const val TAG = "AudioService"
         private const val CHANNEL = "audio"
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP = "de.nyxnord.pocketqmx.STOP_AUDIO"
@@ -64,7 +67,11 @@ class AudioService : Service() {
 
         fun start(context: Context, text: String) {
             val i = Intent(context, AudioService::class.java).putExtra(EXTRA_TEXT, text)
-            runCatching { ContextCompat.startForegroundService(context, i) }
+            try {
+                ContextCompat.startForegroundService(context, i)
+            } catch (e: Exception) {
+                Log.w(TAG, "Can't start the audio service; audio may stop in the background", e)
+            }
         }
 
         fun stop(context: Context) {
