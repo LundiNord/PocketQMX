@@ -3,7 +3,7 @@
 An Android app that controls a QRP Labs QMX / QMX+ transceiver over USB-C, using the radio's CAT command set
 (QMX CAT programming manual, firmware 1_04_004).
 
-Install the APK, then connect the QMX to the phone with a USB-C **data** cable (an OTG cable or a C-to-C data cable).
+Requires Android 16 or later. Install the APK, then connect the QMX to the phone with a USB-C **data** cable (an OTG cable or a C-to-C data cable).
 Android offers to open Pocket QMX. Tick "always" and the app connects automatically every time you plug in.
 
 ## Screenshots

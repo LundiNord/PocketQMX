@@ -13,9 +13,8 @@ android {
 
     defaultConfig {
         applicationId = "de.nyxnord.pocketqmx"
-        minSdk = 26
-        //noinspection OldTargetApi
-        targetSdk = 36
+        minSdk = 36
+        targetSdk = 37
         versionCode = 3
         versionName = "1.1.1"
     }
