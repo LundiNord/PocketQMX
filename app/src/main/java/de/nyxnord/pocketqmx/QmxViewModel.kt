@@ -110,6 +110,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     val audioOn = MutableStateFlow(false)
     /** Audio was on when the radio disconnected: switch it back on when the radio reconnects. */
     private var resumeAudioOnConnect = false
+    /** Runs while the audio service is kept alive, without audio, for a radio that may come back. */
+    private var audioHold: Job? = null
     val phoneMicTx = MutableStateFlow(prefs.getBoolean("phonemic", true))
     val rxGain = MutableStateFlow(audio.rxGain)
     val micGain = MutableStateFlow(audio.micGain)
@@ -150,7 +152,7 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
                     else setStatus("USB permission denied")
                 UsbManager.ACTION_USB_DEVICE_DETACHED ->
                     if (_state.value.connected && isSameUsbDevice(openDeviceName, device.deviceName))
-                        disconnect("QMX unplugged")
+                        disconnect("QMX unplugged", holdAudio = true)
             }
         }
     }
@@ -262,8 +264,9 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Close the CAT connection. [retry]: the link failed while the radio may still be plugged in,
      * so try to connect again (a few times) instead of leaving the app disconnected.
+     * [holdAudio]: the radio may come back soon, so keep the audio service ready for it.
      */
-    fun disconnect(reason: String = "Disconnected", retry: Boolean = false) {
+    fun disconnect(reason: String = "Disconnected", retry: Boolean = false, holdAudio: Boolean = retry) {
         sweepJob?.cancel()
         // A PTT still waiting for the mic must not key the next connection.
         pttJob?.cancel()
@@ -287,10 +290,10 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { p?.close() }
         _state.update { RadioState(status = reason) }
         endMicTx()
-        // Audio belongs to the radio connection: stop it (and the background service) with it.
+        // Audio belongs to the radio connection: stop it with it.
         if (audioOn.value) {
             resumeAudioOnConnect = true
-            setAudio(false)
+            if (holdAudio && AudioService.running) holdAudioService() else setAudio(false)
         }
         if (retry && reconnectAttempts < 3) {
             reconnectAttempts++
@@ -735,14 +738,35 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setAudio(on: Boolean) {
+        val held = audioHold != null
+        audioHold?.cancel()
+        audioHold = null
         audioOn.value = on
         val app = getApplication<Application>()
         if (on) {
-            AudioService.start(app, notificationText(_state.value))
+            val text = notificationText(_state.value)
+            if (held && AudioService.running) AudioService.update(app, text) else AudioService.start(app, text)
             audio.refreshDevices()
             audio.start()
         } else {
             audio.stop()
+            AudioService.stop(app)
+        }
+    }
+
+    /**
+     * Stops the audio but keeps its service for [AUDIO_HOLD_MS]. Android doesn't let an app in the
+     * background start the service again, so without this, audio would stay off after a reconnect
+     * with the screen off.
+     */
+    private fun holdAudioService() {
+        audioOn.value = false
+        audio.stop()
+        val app = getApplication<Application>()
+        AudioService.update(app, "QMX disconnected, waiting for it…")
+        audioHold = viewModelScope.launch {
+            delay(AUDIO_HOLD_MS)
+            audioHold = null
             AudioService.stop(app)
         }
     }
@@ -873,6 +897,8 @@ class QmxViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val MIC_READY_MS = 600L
+        /** How long the audio service waits for a lost radio to come back. */
+        const val AUDIO_HOLD_MS = 5 * 60_000L
         const val ACTION_USB_PERMISSION = "de.nyxnord.pocketqmx.USB_PERMISSION"
         val DEFAULT_MEMS = listOf("CQ CQ DE N0CALL N0CALL K", "TU 5NN K", "QRZ?", "73 TU EE")
     }

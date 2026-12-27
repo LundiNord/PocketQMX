@@ -40,6 +40,7 @@ class AudioService : Service() {
                     ServiceCompat.startForeground(
                         this, NOTIFICATION_ID, build(this, text), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     )
+                    running = true
                 } catch (e: Exception) {
                     // e.g. started while the app was not in the foreground.
                     Log.w(TAG, "Can't run in the foreground; audio may stop in the background", e)
@@ -51,6 +52,11 @@ class AudioService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onDestroy() {
+        running = false
+        super.onDestroy()
+    }
+
     companion object {
         private const val TAG = "AudioService"
         private const val CHANNEL = "audio"
@@ -59,6 +65,10 @@ class AudioService : Service() {
         private const val EXTRA_TEXT = "text"
 
         private val stopRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+        /** The service is up and in the foreground. */
+        @Volatile var running = false
+            private set
 
         /** Emits when the user taps "Stop" in the notification. */
         val stopEvents: SharedFlow<Unit> get() = stopRequests
